@@ -1,0 +1,54 @@
+use librarian_core::db::LibrarianDb;
+use librarian_core::imp_bridge::ImpBridgeClient;
+use librarian_core::librarian_data_dir;
+use librarian_server::{reveal_in_os_file_manager, spawn_server, AppState};
+use std::sync::Mutex;
+
+struct ServerEndpointState {
+    base_url: Mutex<String>,
+}
+
+#[tauri::command]
+fn get_api_base_url(state: tauri::State<'_, ServerEndpointState>) -> String {
+    state.base_url.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    reveal_in_os_file_manager(&path).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
+    let base_url = rt.block_on(async {
+        let db_path = librarian_data_dir().join("librarian.db");
+        let db = LibrarianDb::open(&db_path).expect("open librarian.db");
+        let imp_url = std::env::var("IMP_DAEMON_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:18888".to_string());
+        let bridge = ImpBridgeClient::new(&imp_url);
+        bridge.spawn_playback_guard_ws();
+
+        let addr = spawn_server(AppState { db, bridge }, 18899)
+            .await
+            .expect("bind librarian-server");
+        format!("http://{addr}")
+    });
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(ServerEndpointState {
+            base_url: Mutex::new(base_url),
+        })
+        .invoke_handler(tauri::generate_handler![get_api_base_url, reveal_path])
+        .run(tauri::generate_context!())
+        .expect("error while running Imp Librarian");
+}
