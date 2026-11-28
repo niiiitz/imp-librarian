@@ -29,6 +29,27 @@ else
 fi
 
 echo "2/3 Cross-compiling release Windows binary (${RUST_TARGET})..."
+if [[ -z "${IMP_EMBEDDED_ACOUSTID_API_KEY:-}" ]]; then
+  for CAND_ENV in "${REPO_ROOT}/.env" "${REPO_ROOT}/../simp/.env" "${REPO_ROOT}/../imp/.env" "${HOME}/simp/.env"; do
+    if [[ -f "${CAND_ENV}" ]]; then
+      EMBED_ACOUSTID="$(ENV_FILE="${CAND_ENV}" python3 -c '
+import os
+for line in open(os.environ["ENV_FILE"], encoding="utf-8"):
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        if k.strip() in ("ACOUSTID_API_KEY", "IMP_ACOUSTID_API_KEY"):
+            print(v.strip().strip("\x27\x22"), end="")
+            break
+' 2>/dev/null || true)"
+      if [[ -n "${EMBED_ACOUSTID}" ]]; then
+        export IMP_EMBEDDED_ACOUSTID_API_KEY="${EMBED_ACOUSTID}"
+        echo "   • Baked AcoustID Application key into release binary"
+        break
+      fi
+    fi
+  done
+fi
 if [[ -x "/usr/local/bin/x86_64-w64-mingw32-gcc" && -x "/usr/local/bin/x86_64-w64-mingw32-ar" ]]; then
   TOOLCHAIN_BIN="/usr/local/bin"
 elif [[ -x "${HOME}/.cache/simp-toolchain/bin/x86_64-w64-mingw32-gcc" && -x "${HOME}/.cache/simp-toolchain/bin/x86_64-w64-mingw32-ar" ]]; then

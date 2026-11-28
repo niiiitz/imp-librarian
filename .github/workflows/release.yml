@@ -51,6 +51,7 @@ jobs:
       - name: Build Tauri AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          IMP_EMBEDDED_ACOUSTID_API_KEY: ${{ secrets.ACOUSTID_API_KEY }}
         run: |
           npm --prefix ui run build
           ./ui/node_modules/.bin/tauri build --bundles appimage --ci
@@ -102,6 +103,7 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
           CARGO_PROFILE_RELEASE_STRIP: "debuginfo"
           CARGO_PROFILE_RELEASE_LTO: "thin"
+          IMP_EMBEDDED_ACOUSTID_API_KEY: ${{ secrets.ACOUSTID_API_KEY }}
         run: |
           npm --prefix ui run build
           .\ui\node_modules\.bin\tauri.cmd build --no-bundle --ci

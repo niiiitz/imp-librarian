@@ -106,6 +106,27 @@ PY
 fi
 
 echo "1/4 Building production React UI & Tauri macOS .app bundle..."
+if [[ -z "${IMP_EMBEDDED_ACOUSTID_API_KEY:-}" ]]; then
+  for CAND_ENV in "${REPO_ROOT}/.env" "${REPO_ROOT}/../simp/.env" "${REPO_ROOT}/../imp/.env" "${HOME}/simp/.env"; do
+    if [[ -f "${CAND_ENV}" ]]; then
+      EMBED_ACOUSTID="$(ENV_FILE="${CAND_ENV}" "${PYTHON_BIN}" -c '
+import os
+for line in open(os.environ["ENV_FILE"], encoding="utf-8"):
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        if k.strip() in ("ACOUSTID_API_KEY", "IMP_ACOUSTID_API_KEY"):
+            print(v.strip().strip("\x27\x22"), end="")
+            break
+' 2>/dev/null || true)"
+      if [[ -n "${EMBED_ACOUSTID}" ]]; then
+        export IMP_EMBEDDED_ACOUSTID_API_KEY="${EMBED_ACOUSTID}"
+        echo "   • Baked AcoustID Application key into release binary"
+        break
+      fi
+    fi
+  done
+fi
 if [[ "${IMP_SKIP_UI_BUILD:-0}" != "1" || ! -f "${REPO_ROOT}/ui/dist/index.html" ]]; then
   npm --prefix ui run build
 fi

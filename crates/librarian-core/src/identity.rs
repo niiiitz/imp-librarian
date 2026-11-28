@@ -187,7 +187,8 @@ fn read_key_from_dotenv_file(path: &Path) -> Option<String> {
 /// 1) explicit override
 /// 2) saved UI settings (`~/Library/Application Support/imp-librarian/api_keys.json`)
 /// 3) `ACOUSTID_API_KEY` / `IMP_ACOUSTID_API_KEY` env var
-/// 4) `.env` in current working directory, parent workspace `imp/.env`, or `imp_config_dir()/.env`
+/// 4) `.env` in current working directory, parent workspace `imp/.env`, `librarian_data_dir()/.env`, or `imp_config_dir()/.env`
+/// 5) compile-time `IMP_EMBEDDED_ACOUSTID_API_KEY`
 pub fn resolve_acoustid_api_key(override_key: Option<&str>) -> Option<String> {
     if let Some(k) = override_key.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(k.to_string());
@@ -223,6 +224,12 @@ pub fn resolve_acoustid_api_key(override_key: Option<&str>) -> Option<String> {
     for p in candidate_files {
         if let Some(val) = read_key_from_dotenv_file(&p) {
             return Some(val);
+        }
+    }
+    if let Some(embedded) = option_env!("IMP_EMBEDDED_ACOUSTID_API_KEY") {
+        let trimmed = embedded.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
     None
@@ -524,6 +531,98 @@ fn compute_chromaprint_via_symphonia(path: &Path) -> Result<ComputedFingerprint>
     })
 }
 
+fn fallback_track_record_from_path(db: &LibrarianDb, path: &Path) -> LocalTrackRecord {
+    let path_str = path.to_string_lossy().to_string();
+    if let Some(existing) = db
+        .find_track_by_path_unicode(&path_str)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            db.get_tracks_by_paths(std::slice::from_ref(&path_str))
+                .ok()
+                .and_then(|mut v| v.pop())
+        })
+    {
+        return existing;
+    }
+
+    let resolved = crate::apply::resolve_existing_unicode_path(path).unwrap_or_else(|| path.to_path_buf());
+    let tags = crate::tagging::read_track_tags(&resolved).ok();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp3")
+        .to_ascii_lowercase();
+    let artists_json = tags
+        .as_ref()
+        .and_then(|t| t.artist.as_ref())
+        .and_then(|a| serde_json::to_string(&vec![a]).ok())
+        .unwrap_or_else(|| "[]".to_string());
+
+    LocalTrackRecord {
+        uri: format!("file://{path_str}"),
+        path: path_str,
+        mount_root: String::new(),
+        album_id: None,
+        title: tags.as_ref().and_then(|t| t.title.clone()).unwrap_or(stem),
+        artists_json,
+        album_title: tags.as_ref().and_then(|t| t.album.clone()).unwrap_or_default(),
+        album_artist: tags.as_ref().and_then(|t| t.album_artist.clone()),
+        release_year: tags.as_ref().and_then(|t| t.year).map(|y| y as i32),
+        track_number: tags.as_ref().and_then(|t| t.track_number),
+        disc_number: tags.as_ref().and_then(|t| t.disc_number),
+        duration_ms: 0,
+        art_url: None,
+        art_hash: None,
+        codec: ext,
+        file_mtime: None,
+        file_size: None,
+        source_origin: "direct_path".to_string(),
+    }
+}
+
+async fn resolve_metadata_fallback_candidates(
+    client: Option<&reqwest::Client>,
+    track: &LocalTrackRecord,
+    owned_album_counts: &HashMap<(String, String), usize>,
+    last_mb_req: &mut Option<Instant>,
+) -> Vec<IdentityReleaseCandidate> {
+    let mut cands = Vec::new();
+    if let Some(c) = infer_second_pass_rescue_candidate(track, &HashMap::new(), owned_album_counts)
+    {
+        if let Some(http) = client {
+            if let Some(prev_mb) = *last_mb_req {
+                let elapsed = prev_mb.elapsed();
+                let min_mb_gap = Duration::from_millis(1100);
+                if elapsed < min_mb_gap {
+                    tokio::time::sleep(min_mb_gap - elapsed).await;
+                }
+            }
+            *last_mb_req = Some(Instant::now());
+            if let Ok(mb_cands) = search_musicbrainz_by_artist_and_title(
+                http,
+                &c.artist,
+                &c.title,
+                (track.duration_ms / 1000) as u32,
+                owned_album_counts,
+            )
+            .await
+            {
+                cands.extend(mb_cands);
+            }
+        }
+        cands.push(c);
+    } else if let Some(inferred) = infer_candidate_from_filename(track, owned_album_counts) {
+        cands.push(inferred);
+    }
+    cands
+}
+
 /// Computes Chromaprint fingerprint, queries AcoustID + MusicBrainz for ISRCs and release memberships,
 /// and scores each release in the context of the user's owned library in `librarian.db`.
 pub async fn identify_track_with_context(
@@ -539,63 +638,25 @@ pub async fn identify_track_with_context(
     let fp = match fp_res {
         Ok(fp) => fp,
         Err(e) => {
-            // Fallback: if the file exists in `readdir` on SMB with NFD accents (`2-12 Paper Mâché (Instrumental).mp3`)
-            // and macOS smbfs returns ENOENT on direct open(), infer its identity from its parent `Artist/Album` folder
-            // and query MusicBrainz by `artist + title`!
+            // Fallback: if audio cannot be opened/decoded directly, infer identity from parent
+            // Artist/Album folder & tags and query MusicBrainz by `artist + title`.
             let path_str = path.to_string_lossy().to_string();
-            let dummy_track = db
-                .get_tracks_by_paths(std::slice::from_ref(&path_str))
-                .ok()
-                .and_then(|mut v| v.pop())
-                .unwrap_or_else(|| LocalTrackRecord {
-                    uri: format!("file://{path_str}"),
-                    path: path_str.clone(),
-                    mount_root: String::new(),
-                    album_id: None,
-                    title: path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    artists_json: "[]".to_string(),
-                    album_title: String::new(),
-                    album_artist: None,
-                    release_year: None,
-                    track_number: None,
-                    disc_number: None,
-                    duration_ms: 0,
-                    art_url: None,
-                    art_hash: None,
-                    codec: "mp3".to_string(),
-                    file_mtime: None,
-                    file_size: None,
-                    source_origin: "direct_path".to_string(),
-                });
+            let dummy_track = fallback_track_record_from_path(db, path);
             let all_owned = db.list_all_tracks().unwrap_or_default();
             let owned_counts = build_owned_album_counts(&all_owned);
-            let mut cands = Vec::new();
-            if let Some(c) =
-                infer_second_pass_rescue_candidate(&dummy_track, &HashMap::new(), &owned_counts)
-            {
-                if let Ok(client) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .user_agent(USER_AGENT)
-                    .build()
-                {
-                    if let Ok(mb_cands) = search_musicbrainz_by_artist_and_title(
-                        &client,
-                        &c.artist,
-                        &c.title,
-                        0,
-                        &owned_counts,
-                    )
-                    .await
-                    {
-                        cands.extend(mb_cands);
-                    }
-                }
-                cands.push(c);
-            }
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .user_agent(USER_AGENT)
+                .build()
+                .ok();
+            let mut last_mb_req = None;
+            let cands = resolve_metadata_fallback_candidates(
+                client.as_ref(),
+                &dummy_track,
+                &owned_counts,
+                &mut last_mb_req,
+            )
+            .await;
             if !cands.is_empty() {
                 let err_str = e.to_string();
                 let is_enoent =
@@ -621,17 +682,35 @@ pub async fn identify_track_with_context(
 
     let api_key = resolve_acoustid_api_key(override_key);
     let Some(key) = api_key else {
+        let track_rec = fallback_track_record_from_path(db, path);
+        let all_owned = db.list_all_tracks().unwrap_or_default();
+        let owned_counts = build_owned_album_counts(&all_owned);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(USER_AGENT)
+            .build()
+            .ok();
+        let mut last_mb_req = None;
+        let cands = resolve_metadata_fallback_candidates(
+            client.as_ref(),
+            &track_rec,
+            &owned_counts,
+            &mut last_mb_req,
+        )
+        .await;
+        let note = if cands.is_empty() {
+            "Chromaprint computed locally, but no ACOUSTID_API_KEY is configured and metadata fallback found no match. Add an AcoustID key under API Keys for acoustic lookup.".to_string()
+        } else {
+            "No ACOUSTID_API_KEY configured — matched via folder & MusicBrainz metadata fallback (slower than acoustic fingerprinting). Add an AcoustID key under API Keys for full acoustic lookup.".to_string()
+        };
         return Ok(TrackIdentityReport {
             path: path.to_string_lossy().to_string(),
             duration_sec: fp.duration_sec,
             fingerprint_short_hash: fp.short_hash,
             acoustid_key_configured: false,
             isrcs: Vec::new(),
-            candidates: Vec::new(),
-            note: Some(
-                "Chromaprint computed locally, but no ACOUSTID_API_KEY was found in env or .env."
-                    .to_string(),
-            ),
+            candidates: cands,
+            note: Some(note),
         });
     };
 
@@ -969,17 +1048,6 @@ pub fn start_batch_identify(
     let api_key = resolve_acoustid_api_key(override_key.as_deref());
 
     tokio::spawn(async move {
-        let Some(key) = api_key else {
-            if let Ok(mut guard) = batch_progress_lock().lock() {
-                guard.active = false;
-                guard.error_count = guard.total_tracks;
-                guard.message =
-                    "No ACOUSTID_API_KEY found in environment or .env. Cannot run batch AcoustID."
-                        .to_string();
-            }
-            return;
-        };
-
         let client = match reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
@@ -997,6 +1065,141 @@ pub fn start_batch_identify(
 
         let all_owned = db.list_all_tracks().unwrap_or_default();
         let owned_album_counts = build_owned_album_counts(&all_owned);
+
+        let Some(key) = api_key else {
+            if let Ok(mut guard) = batch_progress_lock().lock() {
+                guard.message = "No ACOUSTID_API_KEY configured — falling back to folder & MusicBrainz metadata rescue (1 req/sec)…".to_string();
+            }
+            let mut last_mb_req: Option<Instant> = None;
+
+            for (idx, track) in tracks.into_iter().enumerate() {
+                if batch_cancel_flag().load(Ordering::SeqCst) {
+                    if let Ok(mut guard) = batch_progress_lock().lock() {
+                        guard.active = false;
+                        guard.cancelled = true;
+                        guard.message = format!(
+                            "Batch metadata fallback paused at {}/{} tracks ({} matched, {} cached).",
+                            guard.processed_tracks,
+                            guard.total_tracks,
+                            guard.matched_count,
+                            guard.cached_hits
+                        );
+                    }
+                    return;
+                }
+
+                if let Ok(mut guard) = batch_progress_lock().lock() {
+                    guard.current_path = track.path.clone();
+                    guard.message = format!(
+                        "[{}/{}] Metadata fallback for {}…",
+                        idx + 1,
+                        guard.total_tracks,
+                        track.title
+                    );
+                }
+
+                let path_buf = PathBuf::from(&track.path);
+                let (disk_size, disk_mtime) = read_file_size_and_mtime(&path_buf);
+                let expected_size = track.file_size.unwrap_or(disk_size);
+                let expected_mtime = track.file_mtime.unwrap_or(disk_mtime);
+
+                if !force_refresh {
+                    if let Ok(Some(cached)) = db.get_recording_identity(&track.path) {
+                        let size_matches = cached.file_size == 0
+                            || expected_size == 0
+                            || cached.file_size == expected_size
+                            || cached.file_size == disk_size;
+                        let mtime_matches = cached.mtime_sec == 0
+                            || expected_mtime == 0
+                            || cached.mtime_sec == expected_mtime
+                            || cached.mtime_sec == disk_mtime;
+                        let cached_cands: Vec<IdentityReleaseCandidate> =
+                            serde_json::from_str(&cached.candidates_json).unwrap_or_default();
+                        if size_matches && mtime_matches && !cached_cands.is_empty() {
+                            let cached_isrcs: Vec<String> =
+                                serde_json::from_str(&cached.isrcs_json).unwrap_or_default();
+                            let item = BatchTrackIdentityItem {
+                                uri: track.uri.clone(),
+                                path: track.path.clone(),
+                                mount_root: track.mount_root.clone(),
+                                codec: track.codec.clone(),
+                                current_title: track.title.clone(),
+                                current_artist: track.effective_artist(),
+                                current_album: track.album_title.clone(),
+                                status: "cached".to_string(),
+                                duration_sec: cached.decoded_duration_sec,
+                                fingerprint_short_hash: cached.raw_fingerprint_b64,
+                                isrcs: cached_isrcs,
+                                candidates: cached_cands,
+                                note: Some("Reused cached identification result".to_string()),
+                            };
+                            if let Ok(mut guard) = batch_progress_lock().lock() {
+                                guard.processed_tracks += 1;
+                                guard.cached_hits += 1;
+                                guard.matched_count += 1;
+                                guard.results.push(item);
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let cands = resolve_metadata_fallback_candidates(
+                    Some(&client),
+                    &track,
+                    &owned_album_counts,
+                    &mut last_mb_req,
+                )
+                .await;
+                let has_match = !cands.is_empty();
+                let item = BatchTrackIdentityItem {
+                    uri: track.uri.clone(),
+                    path: track.path.clone(),
+                    mount_root: track.mount_root.clone(),
+                    codec: track.codec.clone(),
+                    current_title: track.title.clone(),
+                    current_artist: track.effective_artist(),
+                    current_album: track.album_title.clone(),
+                    status: if has_match {
+                        "matched".to_string()
+                    } else {
+                        "no_match".to_string()
+                    },
+                    duration_sec: (track.duration_ms / 1000) as u32,
+                    fingerprint_short_hash: "metadata-fallback".to_string(),
+                    isrcs: Vec::new(),
+                    candidates: cands,
+                    note: Some(if has_match {
+                        "Matched via folder & MusicBrainz metadata (no AcoustID key configured)".to_string()
+                    } else {
+                        "No AcoustID key configured and metadata fallback found no match".to_string()
+                    }),
+                };
+                if let Ok(mut guard) = batch_progress_lock().lock() {
+                    guard.processed_tracks += 1;
+                    if has_match {
+                        guard.matched_count += 1;
+                    } else {
+                        guard.unmatched_count += 1;
+                    }
+                    guard.results.push(item);
+                }
+            }
+
+            if let Ok(mut guard) = batch_progress_lock().lock() {
+                guard.active = false;
+                guard.current_path.clear();
+                guard.message = format!(
+                    "Metadata fallback complete: {}/{} processed · {} matched ({} from cache) · {} unmatched (add ACOUSTID_API_KEY under API Keys for acoustic fingerprinting).",
+                    guard.processed_tracks,
+                    guard.total_tracks,
+                    guard.matched_count,
+                    guard.cached_hits,
+                    guard.unmatched_count,
+                );
+            }
+            return;
+        };
 
         let mut last_acoustid_req: Option<Instant> = None;
         let mut last_mb_req: Option<Instant> = None;
@@ -2759,5 +2962,37 @@ mod tests {
             .signals
             .iter()
             .any(|s| s.contains("Matches existing English album in your library (12 tracks)")));
+    }
+
+    #[tokio::test]
+    async fn keyless_fallback_resolves_folder_metadata_without_acoustid_key() {
+        let track = LocalTrackRecord {
+            uri: "file:///Music/Sample Band/Neon Horizon/03 Midnight Drive.flac".to_string(),
+            path: "/Music/Sample Band/Neon Horizon/03 Midnight Drive.flac".to_string(),
+            mount_root: "/Music".to_string(),
+            album_id: None,
+            title: "Track 03".to_string(),
+            artists_json: r#"["Unknown Artist"]"#.to_string(),
+            album_title: String::new(),
+            album_artist: None,
+            release_year: None,
+            track_number: Some(3),
+            disc_number: None,
+            duration_ms: 195_000,
+            art_url: None,
+            art_hash: None,
+            codec: "flac".to_string(),
+            file_mtime: Some(100),
+            file_size: Some(1000),
+            source_origin: "direct_scan".to_string(),
+        };
+        let mut last_mb_req = None;
+        let cands =
+            resolve_metadata_fallback_candidates(None, &track, &HashMap::new(), &mut last_mb_req)
+                .await;
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].artist, "Sample Band");
+        assert_eq!(cands[0].album, "Neon Horizon");
+        assert_eq!(cands[0].title, "Midnight Drive");
     }
 }
