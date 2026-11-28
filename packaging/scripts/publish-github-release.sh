@@ -30,7 +30,9 @@ VERSION="${TAG#v}"
 if [[ "${IMP_SKIP_BUILD:-0}" != "1" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
     ./packaging/scripts/package-macos.sh "${VERSION}"
-    IMP_SKIP_UI_BUILD=1 ./packaging/scripts/package-windows.sh
+    if [[ "${IMP_UPLOAD_LOCAL_WINDOWS:-0}" == "1" ]]; then
+      IMP_SKIP_UI_BUILD=1 ./packaging/scripts/package-windows.sh
+    fi
     IMP_SKIP_UI_BUILD=1 ./packaging/scripts/package-linux.sh
   else
     ./packaging/scripts/package-linux.sh
@@ -154,10 +156,11 @@ existing_assets = {a["name"]: a["id"] for a in rel.get("assets", [])}
 
 assets = [
     ("dist/Imp-Librarian-macos-arm64.zip", "application/zip"),
-    ("dist/imp-librarian-windows-portable-x86_64.zip", "application/zip"),
     ("dist/imp-librarian-linux-userland-x86_64.tar.gz", "application/gzip"),
     ("dist/Imp-Librarian-linux-x86_64.AppImage", "application/octet-stream"),
 ]
+if os.environ.get("IMP_UPLOAD_LOCAL_WINDOWS", "0") == "1":
+    assets.append(("dist/imp-librarian-windows-portable-x86_64.zip", "application/zip"))
 
 for path, ctype in assets:
     if not os.path.isfile(path):

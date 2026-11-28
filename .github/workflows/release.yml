@@ -5,12 +5,24 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing release tag (e.g. v0.1.0-alpha.1) to attach/replace artifacts"
+        required: false
+        type: string
+        default: ""
+      skip_linux:
+        description: "Skip Linux AppImage job (e.g. when rebuilding Windows only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   linux-appimage:
+    if: ${{ !inputs.skip_linux }}
     name: Linux AppImage (Bazzite / SteamOS / x86_64)
     runs-on: ubuntu-24.04
     steps:
@@ -56,9 +68,105 @@ jobs:
           name: Imp-Librarian-linux-x86_64.AppImage
           path: dist/Imp-Librarian-linux-x86_64.AppImage
 
-      - name: Attach AppImage to GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach AppImage to GitHub Release (on tag push or manual target tag)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.release_tag || github.ref_name, '-') }}
           files: dist/Imp-Librarian-linux-x86_64.AppImage
+
+  windows-portable:
+    name: Windows Portable MSVC (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build native Windows MSVC binary (static WebView2Loader)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_STRIP: "debuginfo"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
+        run: |
+          npm --prefix ui run build
+          .\ui\node_modules\.bin\tauri.cmd build --no-bundle --ci
+
+      - name: Stage Portable Windows ZIP
+        shell: pwsh
+        run: |
+          $outDir = "dist\imp-librarian-windows-portable"
+          $zipPath = "dist\imp-librarian-windows-portable-x86_64.zip"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $outDir, $zipPath
+          New-Item -ItemType Directory -Force -Path "$outDir\data\bin" | Out-Null
+
+          $builtExe = "target\release\imp-librarian.exe"
+          if (-not (Test-Path $builtExe)) {
+            throw "Missing built executable at $builtExe"
+          }
+          Copy-Item $builtExe "$outDir\Imp Librarian.exe"
+
+          @'
+          Imp Librarian Portable Mode Marker
+          ==================================
+          Keeping this file (portable.txt) next to Imp Librarian.exe stores librarian.db,
+          undo journals, and saved API keys in the sibling data\ folder.
+
+          Delete portable.txt if you prefer Imp Librarian to store data in
+          %LOCALAPPDATA%\imp-librarian instead.
+          '@ | Set-Content -Encoding UTF8 "$outDir\portable.txt"
+
+          @'
+          ======================================================================
+           Imp Librarian — Windows Portable Edition (x86_64 MSVC)
+          ======================================================================
+
+          1. HOW TO LAUNCH
+             Double-click `Imp Librarian.exe`.
+             - Built with Microsoft MSVC and statically linked WebView2Loader.
+             - Uses Microsoft Edge WebView2 (preinstalled on Windows 10/11).
+             - Automatically connects to a local running Imp instance at
+               http://127.0.0.1:18888 (set IMP_DAEMON_URL to override if needed).
+
+          2. PORTABLE MODE (`data\` FOLDER)
+             - Because `portable.txt` sits next to `Imp Librarian.exe`, your SQLite
+               catalog cache (`data\librarian.db`), undo journals, and saved API keys
+               (`data\api_keys.json` or optional `data\.env`) live inside `data\`.
+             - Delete `portable.txt` to use `%LOCALAPPDATA%\imp-librarian` instead.
+
+          3. OPTIONAL FFMPEG FALLBACK FOR ACOUSTID
+             - If you run AcoustID fingerprinting on malformed MP3/audio files where
+               built-in pure-Rust decoding fails, place `ffmpeg.exe` in `data\bin\`
+               or add `ffmpeg.exe` to your Windows PATH.
+          '@ | Set-Content -Encoding UTF8 "$outDir\README-WINDOWS.txt"
+
+          Push-Location dist
+          python -m zipfile -c "imp-librarian-windows-portable-x86_64.zip" "imp-librarian-windows-portable"
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imp-librarian-windows-portable-x86_64.zip
+          path: dist/imp-librarian-windows-portable-x86_64.zip
+
+      - name: Attach Windows Portable ZIP to GitHub Release (on tag push or manual target tag)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.release_tag || github.ref_name, '-') }}
+          files: dist/imp-librarian-windows-portable-x86_64.zip
