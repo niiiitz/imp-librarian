@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "imp-librarian"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "librarian-core",
  "librarian-server",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "librarian-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "librarian-server"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",

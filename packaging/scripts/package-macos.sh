@@ -64,7 +64,7 @@ if os.path.isfile("Cargo.toml"):
         with open("Cargo.toml", "w", encoding="utf-8") as f:
             f.write(next_src)
 
-if os.path.isfile("Cargo.lock"):
+if [[ -f "Cargo.lock" ]]; then
     with open("Cargo.lock", "r", encoding="utf-8") as f:
         lock_src = f.read()
     lock_next = re.sub(
@@ -75,6 +75,30 @@ if os.path.isfile("Cargo.lock"):
     if lock_next != lock_src:
         with open("Cargo.lock", "w", encoding="utf-8") as f:
             f.write(lock_next)
+fi
+
+if os.path.isfile("README.md"):
+    with open("README.md", "r", encoding="utf-8") as f:
+        readme_src = f.read()
+    shield_ver = raw_ver.replace("-", "--")
+    readme_next = re.sub(
+        r"\[!\[Status: v[^\]]+\]\(https://img\.shields\.io/badge/status-v[^)]+\)\]\([^)]+\)",
+        f"[![Status: v{raw_ver}](https://img.shields.io/badge/status-v{shield_ver}-ff6a00?style=flat-square)](https://github.com/niiiitz/imp-librarian/releases)",
+        readme_src,
+    )
+    readme_next = re.sub(
+        r"## Download Imp Librarian \(`v[^`]+`\)",
+        f"## Download Imp Librarian (`v{raw_ver}`)",
+        readme_next,
+    )
+    readme_next = re.sub(
+        r"(https://github\.com/niiiitz/imp-librarian/releases/download/)v[^/]+/",
+        rf"\1v{raw_ver}/",
+        readme_next,
+    )
+    if readme_next != readme_src:
+        with open("README.md", "w", encoding="utf-8") as f:
+            f.write(readme_next)
 
 print(raw_ver, end="")
 PY
