@@ -136,23 +136,17 @@ pub fn resolve_existing_unicode_path(p: &Path) -> Option<PathBuf> {
             continue;
         }
         let want_nfc = nfc_str(&raw_name);
-        let want_lower = want_nfc.to_lowercase();
         let mut matched: Option<PathBuf> = None;
-        let mut ci_fallback: Option<PathBuf> = None;
         if let Ok(rd) = std::fs::read_dir(&cur) {
             for entry in rd.flatten() {
                 let entry_name = entry.file_name();
-                let entry_nfc = nfc_str(&entry_name.to_string_lossy());
-                if entry_nfc == want_nfc {
+                if nfc_str(&entry_name.to_string_lossy()) == want_nfc {
                     matched = Some(entry.path());
                     break;
                 }
-                if ci_fallback.is_none() && entry_nfc.to_lowercase() == want_lower {
-                    ci_fallback = Some(entry.path());
-                }
             }
         }
-        cur = matched.or(ci_fallback)?;
+        cur = matched?;
     }
     cur.exists().then_some(cur)
 }

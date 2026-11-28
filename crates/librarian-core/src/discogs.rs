@@ -137,6 +137,7 @@ pub fn resolve_discogs_token(override_token: Option<&str>) -> Option<String> {
             candidate_files.push(ws_parent.join("imp").join(".env"));
         }
     }
+    candidate_files.push(crate::librarian_data_dir().join(".env"));
     candidate_files.push(imp_config_dir().join(".env"));
 
     for p in candidate_files {

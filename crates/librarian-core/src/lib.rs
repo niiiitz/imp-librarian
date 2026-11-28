@@ -13,7 +13,7 @@ pub mod staging;
 pub mod tagging;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -80,18 +80,31 @@ pub fn now_unix_nanos() -> u128 {
         .unwrap_or(0)
 }
 
-/// Canonical local-SSD data directory for `imp-librarian` (`librarian.db`, journals, undo art).
-/// Never placed on SMB shares so SQLite WAL remains safe from network-FS locking issues.
-pub fn librarian_data_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("IMP_LIBRARIAN_DATA_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+fn resolve_data_dir_with_exe(
+    env_override: Option<&str>,
+    exe_path: Option<&Path>,
+    fallback_local_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(trimmed) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        if exe_dir.join("portable.txt").is_file() {
+            return exe_dir.join("data");
         }
     }
-    dirs::data_local_dir()
+    fallback_local_dir
         .unwrap_or_else(|| PathBuf::from("."))
         .join("imp-librarian")
+}
+
+/// Canonical local-SSD data directory for `imp-librarian` (`librarian.db`, journals, undo art).
+/// Uses `<exe_dir>/data` when `portable.txt` sits beside the executable, and otherwise OS app data.
+/// Never placed on SMB shares so SQLite WAL remains safe from network-FS locking issues.
+pub fn librarian_data_dir() -> PathBuf {
+    let env_override = std::env::var("IMP_LIBRARIAN_DATA_DIR").ok();
+    let exe_path = std::env::current_exe().ok();
+    resolve_data_dir_with_exe(env_override.as_deref(), exe_path.as_deref(), dirs::data_local_dir())
 }
 
 /// Resolves Imp's local data directory (`imp`, falling back to legacy `simp` if `imp` does not exist).
@@ -230,4 +243,38 @@ pub fn uri_to_local_path(uri: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_data_dir_with_exe;
+    use tempfile::TempDir;
+
+    #[test]
+    fn portable_marker_uses_sibling_data_dir_and_env_override_wins() {
+        let tmp = TempDir::new().unwrap();
+        let exe_path = tmp.path().join("imp-librarian.exe");
+        let fallback = tmp.path().join("local-app-data");
+
+        assert_eq!(
+            resolve_data_dir_with_exe(None, Some(&exe_path), Some(fallback.clone())),
+            fallback.join("imp-librarian")
+        );
+
+        std::fs::write(tmp.path().join("portable.txt"), "portable\n").unwrap();
+        assert_eq!(
+            resolve_data_dir_with_exe(None, Some(&exe_path), Some(fallback.clone())),
+            tmp.path().join("data")
+        );
+
+        let override_dir = tmp.path().join("custom-override");
+        assert_eq!(
+            resolve_data_dir_with_exe(
+                Some(&override_dir.to_string_lossy()),
+                Some(&exe_path),
+                Some(fallback),
+            ),
+            override_dir
+        );
+    }
 }

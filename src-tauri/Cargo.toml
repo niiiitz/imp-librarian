@@ -7,7 +7,7 @@ default-run = "imp-librarian"
 
 [lib]
 name = "imp_librarian_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+path = "src/lib.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -218,6 +218,7 @@ pub fn resolve_acoustid_api_key(override_key: Option<&str>) -> Option<String> {
             }
         }
     }
+    candidate_files.push(crate::librarian_data_dir().join(".env"));
     candidate_files.push(imp_config_dir().join(".env"));
     for p in candidate_files {
         if let Some(val) = read_key_from_dotenv_file(&p) {
@@ -225,6 +226,17 @@ pub fn resolve_acoustid_api_key(override_key: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+fn configure_hidden_command(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW prevents transient console flashes in GUI builds.
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// Decodes up to 120 seconds of audio via `symphonia`, falling back to `ffmpeg` PCM decode if
@@ -245,29 +257,65 @@ pub fn compute_chromaprint_fingerprint(path: &Path) -> Result<ComputedFingerprin
     }
 }
 
-fn find_ffmpeg_binary() -> Option<&'static str> {
-    for cand in ["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
-        if cand == "ffmpeg" {
-            if std::process::Command::new(cand)
+fn find_ffmpeg_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for local in [dir.join("data").join("bin").join("ffmpeg.exe"), dir.join("ffmpeg.exe")] {
+                    if local.is_file() {
+                        return Some(local);
+                    }
+                }
+            }
+        }
+        for cand in ["ffmpeg.exe", "ffmpeg"] {
+            let mut cmd = std::process::Command::new(cand);
+            configure_hidden_command(&mut cmd);
+            if cmd
                 .arg("-version")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok()
             {
-                return Some(cand);
+                return Some(PathBuf::from(cand));
             }
-        } else if Path::new(cand).is_file() {
-            return Some(cand);
         }
+        None
     }
-    None
+    #[cfg(not(windows))]
+    {
+        for cand in [
+            "ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ] {
+            if cand == "ffmpeg" {
+                if std::process::Command::new(cand)
+                    .arg("-version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok()
+                {
+                    return Some(PathBuf::from(cand));
+                }
+            } else if Path::new(cand).is_file() {
+                return Some(PathBuf::from(cand));
+            }
+        }
+        None
+    }
 }
 
 fn compute_chromaprint_via_ffmpeg(path: &Path) -> Result<ComputedFingerprint> {
     let bin = find_ffmpeg_binary()
         .ok_or_else(|| anyhow!("ffmpeg binary not available for PCM decode fallback"))?;
-    let out = std::process::Command::new(bin)
+    let mut cmd = std::process::Command::new(bin);
+    configure_hidden_command(&mut cmd);
+    let out = cmd
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -2421,7 +2469,9 @@ async fn post_acoustid_with_fallback(client: &reqwest::Client, form_body: &str) 
     // IPv4 HTTP/1.1 curl fallback (avoids macOS IPv6/HTTP2 resets on api.acoustid.org)
     let body_owned = form_body.to_string();
     tokio::task::spawn_blocking(move || {
-        let out = std::process::Command::new("curl")
+        let mut cmd = std::process::Command::new("curl");
+        configure_hidden_command(&mut cmd);
+        let out = cmd
             .args([
                 "-4",
                 "--http1.1",

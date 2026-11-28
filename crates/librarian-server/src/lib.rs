@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 
 pub type FocusWindowHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -75,7 +76,7 @@ fn pending_focus_lock() -> &'static Mutex<Option<FocusTrackRequest>> {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/api/status", get(status_handler))
         .route(
             "/api/settings/api-keys",
@@ -166,7 +167,37 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+    if let Some(ui_dir) = resolve_static_ui_dir() {
+        router = router.fallback_service(
+            ServeDir::new(&ui_dir).fallback(ServeFile::new(ui_dir.join("index.html"))),
+        );
+    }
+    router
+}
+
+fn resolve_static_ui_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("IMP_LIBRARIAN_UI_DIR") {
+        let p = PathBuf::from(raw.trim());
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            if let Some(share_dir) = bin_dir.parent() {
+                let sibling = share_dir.join("ui");
+                if sibling.join("index.html").is_file() {
+                    return Some(sibling);
+                }
+            }
+            let same_dir = bin_dir.join("ui");
+            if same_dir.join("index.html").is_file() {
+                return Some(same_dir);
+            }
+        }
+    }
+    None
 }
 
 /// Binds and spawns the local Axum HTTP server on `127.0.0.1:<port>` (or port 0 fallback).
@@ -1146,14 +1177,20 @@ pub fn reveal_in_os_file_manager(path_str: &str) -> Result<()> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let dir = resolved_parent.unwrap_or_else(|| {
-            if raw_p.is_file() {
-                raw_p.parent().unwrap_or(&raw_p).to_path_buf()
+        let target = if let Some(ref f) = resolved_file {
+            if f.is_dir() {
+                f.clone()
             } else {
-                raw_p
+                f.parent().unwrap_or(f).to_path_buf()
             }
-        });
-        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        } else if let Some(ref dir) = resolved_parent {
+            dir.clone()
+        } else if raw_p.is_file() {
+            raw_p.parent().unwrap_or(&raw_p).to_path_buf()
+        } else {
+            raw_p
+        };
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
         Ok(())
     }
 }
