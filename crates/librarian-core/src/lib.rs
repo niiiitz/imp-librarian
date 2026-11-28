@@ -7,6 +7,7 @@ pub mod db;
 pub mod discogs;
 pub mod identity;
 pub mod imp_bridge;
+pub mod internet_archive;
 pub mod mount_monitor;
 pub mod staging;
 pub mod tagging;

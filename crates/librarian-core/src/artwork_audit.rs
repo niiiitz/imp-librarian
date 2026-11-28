@@ -27,6 +27,11 @@ pub struct CollectionCatalogItem {
     pub album_title: String,
     pub album_artist: String,
     pub release_year: Option<i32>,
+    /// `"missing"` | `"partial"` | `"mixed"` | `"ok"`
+    pub year_status: String,
+    pub missing_year_count: usize,
+    pub distinct_years: Vec<i32>,
+    pub year_outlier_track_paths: Vec<String>,
     pub track_count: usize,
     pub codecs: Vec<String>,
     /// `"missing"` | `"partial"` | `"mixed"` | `"ok"`
@@ -48,6 +53,10 @@ pub struct CollectionsCatalogReport {
     pub partial_art_collections: usize,
     pub mixed_art_collections: usize,
     pub ok_collections: usize,
+    pub missing_year_collections: usize,
+    pub partial_year_collections: usize,
+    pub mixed_year_collections: usize,
+    pub ok_year_collections: usize,
     pub png_time_false_positives_filtered: usize,
     pub filtered_total: usize,
     pub collections: Vec<CollectionCatalogItem>,
@@ -209,6 +218,40 @@ pub fn build_collections_catalog(tracks: &[LocalTrackRecord]) -> CollectionsCata
         .unwrap_or_else(|| "Unknown Artist".to_string());
 
         let release_year = dominant_year(&group_tracks);
+        let mut distinct_years_set: BTreeSet<i32> = BTreeSet::new();
+        let mut missing_year_count = 0usize;
+        for t in &group_tracks {
+            if let Some(y) = t.release_year.filter(|&y| (1900..=2100).contains(&y)) {
+                distinct_years_set.insert(y);
+            } else {
+                missing_year_count += 1;
+            }
+        }
+        let distinct_years: Vec<i32> = distinct_years_set.into_iter().collect();
+        let year_status = if distinct_years.is_empty() {
+            report.missing_year_collections += 1;
+            "missing".to_string()
+        } else if distinct_years.len() > 1 {
+            report.mixed_year_collections += 1;
+            "mixed".to_string()
+        } else if missing_year_count > 0 {
+            report.partial_year_collections += 1;
+            "partial".to_string()
+        } else {
+            report.ok_year_collections += 1;
+            "ok".to_string()
+        };
+        let year_outlier_track_paths: Vec<String> = match release_year {
+            Some(dom_y) => group_tracks
+                .iter()
+                .filter_map(|t| match t.release_year.filter(|&y| (1900..=2100).contains(&y)) {
+                    Some(y) if y == dom_y => None,
+                    _ => Some(t.path.clone()),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
         let codecs: Vec<String> = group_tracks
             .iter()
             .map(|t| t.codec.trim().to_ascii_uppercase())
@@ -327,6 +370,10 @@ pub fn build_collections_catalog(tracks: &[LocalTrackRecord]) -> CollectionsCata
             album_title,
             album_artist,
             release_year,
+            year_status,
+            missing_year_count,
+            distinct_years,
+            year_outlier_track_paths,
             track_count: group_tracks.len(),
             codecs,
             art_status,
@@ -355,8 +402,8 @@ fn status_priority(status: &str) -> u8 {
     }
 }
 
-/// Applies filter (`all`, `needs_art`, `missing`, `partial`, `mixed`, `ok`), substring search,
-/// sort (`tracks_desc`, `alpha`), and pagination while keeping top-level summary counts intact.
+/// Applies filter (`all`, `needs_art`, `missing`, `partial`, `mixed`, `ok`, `missing_year`, `mixed_year`, `needs_year`),
+/// substring search, sort (`tracks_desc`, `alpha`), and pagination while keeping top-level summary counts intact.
 pub fn filter_and_paginate_catalog(
     mut report: CollectionsCatalogReport,
     filter: &str,
@@ -379,6 +426,9 @@ pub fn filter_and_paginate_catalog(
                 "mixed" => c.art_status == "mixed",
                 "ok" => c.art_status == "ok",
                 "needs_art" => c.art_status != "ok",
+                "missing_year" => c.year_status == "missing",
+                "mixed_year" => c.year_status == "mixed" || c.year_status == "partial",
+                "needs_year" => c.year_status != "ok",
                 _ => true,
             };
             if !status_ok {
@@ -887,7 +937,35 @@ async fn search_steamgriddb(
     out
 }
 
-/// Concurrently queries iTunes (US + JP), Deezer, optional SteamGridDB, and Discogs/MusicBrainz
+pub use crate::internet_archive::{
+    parse_archive_org_identifier, parse_archive_search_docs, pick_best_archive_cover_file,
+    sanitize_archive_lucene_terms, search_internet_archive,
+};
+
+/// Strips a leading `artist` prefix from `query` when combined searches (e.g., studio + OST title)
+/// miss catalog matches keyed purely by title.
+pub fn strip_leading_artist_from_query(query: &str, artist: Option<&str>) -> Option<String> {
+    let q = query.trim();
+    let art = artist?.trim();
+    if art.len() < 2 || q.len() <= art.len() {
+        return None;
+    }
+    let q_low = q.to_ascii_lowercase();
+    let a_low = art.to_ascii_lowercase();
+    if !q_low.starts_with(&a_low) {
+        return None;
+    }
+    let rest = q[art.len()..]
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '/'))
+        .trim();
+    if rest.len() >= 2 && rest.to_ascii_lowercase() != q_low {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+/// Concurrently queries iTunes (US + JP), Deezer, Internet Archive, optional SteamGridDB, and Discogs/MusicBrainz
 /// for high-resolution square cover art candidates, plus returns a safe VGMdb browser search URL.
 pub async fn search_multi_source_covers(
     query: &str,
@@ -895,6 +973,10 @@ pub async fn search_multi_source_covers(
     discogs_token: Option<&str>,
 ) -> MultiSourceCoverSearchResult {
     let trimmed = query.trim();
+    let fallback_title = strip_leading_artist_from_query(trimmed, artist).or_else(|| {
+        let stripped = strip_vgm_noise_for_game_search(trimmed);
+        (stripped.len() >= 3 && stripped != trimmed).then_some(stripped)
+    });
     let encoded_vgmdb: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
     let vgmdb_search_url = format!("https://vgmdb.net/search?q={encoded_vgmdb}");
 
@@ -906,6 +988,7 @@ pub async fn search_multi_source_covers(
         "iTunes US".to_string(),
         "iTunes JP".to_string(),
         "Deezer".to_string(),
+        "Internet Archive".to_string(),
         if discogs_authenticated {
             "Discogs + MusicBrainz".to_string()
         } else {
@@ -933,10 +1016,11 @@ pub async fn search_multi_source_covers(
         }
     };
 
-    let (us_res, jp_res, dz_res, sg_res, catalog_res) = tokio::join!(
+    let (mut us_res, mut jp_res, dz_res, ia_res, sg_res, catalog_res) = tokio::join!(
         search_itunes(&client, trimmed, "us", "itunes_us", "iTunes US"),
         search_itunes(&client, trimmed, "jp", "itunes_jp", "iTunes JP"),
         search_deezer(&client, trimmed),
+        search_internet_archive(&client, trimmed, fallback_title.as_deref()),
         async {
             if let Some(ref k) = steam_key {
                 search_steamgriddb(&client, trimmed, k).await
@@ -954,6 +1038,17 @@ pub async fn search_multi_source_covers(
             .and_then(|r| r.ok())
         },
     );
+
+    if us_res.is_empty() && jp_res.is_empty() {
+        if let Some(ref ft) = fallback_title {
+            let (fu, fj) = tokio::join!(
+                search_itunes(&client, ft, "us", "itunes_us", "iTunes US"),
+                search_itunes(&client, ft, "jp", "itunes_jp", "iTunes JP"),
+            );
+            us_res = fu;
+            jp_res = fj;
+        }
+    }
 
     let mut seen_itunes_ids = std::collections::HashSet::new();
     let mut seen_cover_urls = std::collections::HashSet::new();
@@ -979,6 +1074,9 @@ pub async fn search_multi_source_covers(
         }
     }
     for c in dz_res {
+        push_unique(c);
+    }
+    for c in ia_res {
         push_unique(c);
     }
     if let Some(releases) = catalog_res {
@@ -1014,6 +1112,414 @@ pub async fn search_multi_source_covers(
         discogs_authenticated,
         vgmdb_search_url,
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchYearMatch {
+    pub collection_id: String,
+    pub mount_root: String,
+    pub dir_path: String,
+    pub relative_dir: String,
+    pub album_title: String,
+    pub album_artist: String,
+    pub track_count: usize,
+    pub track_paths: Vec<String>,
+    pub matched_year: i32,
+    pub matched_title: String,
+    pub matched_artist: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub confidence: f32,
+    pub high_confidence: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchYearLookupProgress {
+    pub active: bool,
+    pub total_collections: usize,
+    pub processed_collections: usize,
+    pub matched_count: usize,
+    pub high_confidence_count: usize,
+    pub current_album: String,
+    pub message: String,
+    pub matches: Vec<BatchYearMatch>,
+}
+
+static BATCH_YEAR_PROGRESS: std::sync::OnceLock<std::sync::Mutex<BatchYearLookupProgress>> =
+    std::sync::OnceLock::new();
+static BATCH_YEAR_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn batch_year_lock() -> &'static std::sync::Mutex<BatchYearLookupProgress> {
+    BATCH_YEAR_PROGRESS.get_or_init(|| std::sync::Mutex::new(BatchYearLookupProgress::default()))
+}
+
+pub fn get_batch_year_lookup_progress() -> BatchYearLookupProgress {
+    batch_year_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn stop_batch_year_lookup() -> BatchYearLookupProgress {
+    BATCH_YEAR_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut g) = batch_year_lock().lock() {
+        g.active = false;
+        g.message = format!(
+            "Stopped after {}/{} collections ({} matched, {} high-confidence).",
+            g.processed_collections, g.total_collections, g.matched_count, g.high_confidence_count
+        );
+        return g.clone();
+    }
+    BatchYearLookupProgress::default()
+}
+
+fn word_token_similarity(raw_a: &str, raw_b: &str) -> f32 {
+    let tok = |s: &str| -> std::collections::HashSet<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let set_a = tok(raw_a);
+    let set_b = tok(raw_b);
+    if set_a.is_empty() || set_b.is_empty() {
+        return 0.0;
+    }
+    let inter = set_a.intersection(&set_b).count() as f32;
+    let union = set_a.union(&set_b).count() as f32;
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn field_similarity(raw_a: &str, key_a: &str, raw_b: &str, key_b: &str) -> f32 {
+    if key_a.is_empty() || key_b.is_empty() {
+        return 0.0;
+    }
+    if key_a == key_b {
+        return 1.0;
+    }
+    let jaccard = word_token_similarity(raw_a, raw_b);
+    let contained = (key_a.contains(key_b) || key_b.contains(key_a))
+        && key_a.len().min(key_b.len()) >= 4;
+    if contained {
+        jaccard.max(0.82)
+    } else {
+        jaccard
+    }
+}
+
+fn is_generic_or_self_artist(album_artist: &str, album_title: &str) -> bool {
+    let art_key = crate::artist_containers::canonicalize_artist_key(album_artist);
+    let alb_key = crate::artist_containers::canonicalize_artist_key(album_title);
+    art_key.is_empty()
+        || art_key == "variousartists"
+        || art_key == "variousartist"
+        || art_key == "unknownartist"
+        || art_key == "soundtracks"
+        || art_key == "soundtrack"
+        || (!alb_key.is_empty() && art_key == alb_key)
+}
+
+/// Scores how well a remote release candidate matches a local collection's title, artist, and valid year.
+/// Returns a confidence in `[0.0, 1.0]` (`0.0` when year is missing/invalid or title is unrelated).
+pub fn score_year_candidate(
+    album_title: &str,
+    album_artist: &str,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_year: Option<i32>,
+) -> f32 {
+    let Some(y) = cand_year else {
+        return 0.0;
+    };
+    if !(1900..=2100).contains(&y) {
+        return 0.0;
+    }
+    let alb_norm = crate::consolidation::normalize_album_key(album_title);
+    let cand_alb_norm = crate::consolidation::normalize_album_key(cand_title);
+    let title_sim = field_similarity(album_title, &alb_norm, cand_title, &cand_alb_norm);
+    if title_sim < 0.35 {
+        return 0.0;
+    }
+
+    if is_generic_or_self_artist(album_artist, album_title) {
+        if alb_norm == cand_alb_norm {
+            return 0.90;
+        }
+        return (title_sim * 0.88).clamp(0.0, 0.88);
+    }
+
+    let art_norm = crate::artist_containers::canonicalize_artist_key(album_artist);
+    let cand_art_norm = crate::artist_containers::canonicalize_artist_key(cand_artist);
+    let art_sim = field_similarity(album_artist, &art_norm, cand_artist, &cand_art_norm);
+    (0.65 * title_sim + 0.35 * art_sim).clamp(0.0, 1.0)
+}
+
+/// Starts a background job looking up release years for collections with `year_status == "missing"`.
+/// Never modifies files directly; matched results are staged explicitly by the user.
+pub fn start_batch_year_lookup(
+    tracks: Vec<LocalTrackRecord>,
+    max_collections: usize,
+    search_filter: Option<String>,
+    discogs_token: Option<String>,
+) -> BatchYearLookupProgress {
+    use std::sync::atomic::Ordering;
+
+    BATCH_YEAR_CANCEL.store(true, Ordering::SeqCst);
+
+    let report = build_collections_catalog(&tracks);
+    let q = search_filter
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut targets: Vec<CollectionCatalogItem> = report
+        .collections
+        .into_iter()
+        .filter(|c| {
+            if c.year_status != "missing" {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            c.album_title.to_ascii_lowercase().contains(&q)
+                || c.album_artist.to_ascii_lowercase().contains(&q)
+                || c.relative_dir.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+    targets.sort_by(|a, b| {
+        b.track_count
+            .cmp(&a.track_count)
+            .then_with(|| a.album_title.to_ascii_lowercase().cmp(&b.album_title.to_ascii_lowercase()))
+    });
+    targets.truncate(max_collections.clamp(1, 200));
+
+    let total_collections = targets.len();
+    let initial = BatchYearLookupProgress {
+        active: total_collections > 0,
+        total_collections,
+        processed_collections: 0,
+        matched_count: 0,
+        high_confidence_count: 0,
+        current_album: targets.first().map(|c| c.album_title.clone()).unwrap_or_default(),
+        message: if total_collections > 0 {
+            format!("Starting Batch Year Lookup for {total_collections} missing-year album(s)…")
+        } else {
+            "No missing-year collections matched.".to_string()
+        },
+        matches: Vec::new(),
+    };
+
+    if let Ok(mut g) = batch_year_lock().lock() {
+        *g = initial.clone();
+    }
+
+    if total_collections == 0 {
+        return initial;
+    }
+
+    BATCH_YEAR_CANCEL.store(false, Ordering::SeqCst);
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .user_agent("ImpLibrarian/0.1 (+https://github.com/niiiitz/imp)")
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        for (idx, item) in targets.iter().enumerate() {
+            if BATCH_YEAR_CANCEL.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(mut g) = batch_year_lock().lock() {
+                g.current_album = item.album_title.clone();
+                g.message = format!(
+                    "Looking up {}/{}: {} ({} matched so far)…",
+                    idx + 1,
+                    total_collections,
+                    item.album_title,
+                    g.matched_count
+                );
+            }
+
+            let generic_art = is_generic_or_self_artist(&item.album_artist, &item.album_title);
+            let query = if generic_art {
+                item.album_title.clone()
+            } else {
+                format!("{} {}", item.album_artist, item.album_title)
+            };
+
+            type BestYearCand = (f32, i32, String, String, String, String);
+            let mut best: Option<BestYearCand> = None;
+            fn consider_cand(
+                item: &CollectionCatalogItem,
+                best: &mut Option<BestYearCand>,
+                title: &str,
+                artist: &str,
+                year: Option<i32>,
+                prov: &str,
+                label: &str,
+            ) {
+                let conf =
+                    score_year_candidate(&item.album_title, &item.album_artist, title, artist, year);
+                if conf < 0.55 {
+                    return;
+                }
+                let Some(yr) = year else {
+                    return;
+                };
+                let replace = match best {
+                    None => true,
+                    Some((prev_c, prev_y, _, _, _, _)) => {
+                        conf > *prev_c + 0.02 || ((conf - *prev_c).abs() <= 0.02 && yr < *prev_y)
+                    }
+                };
+                if replace {
+                    *best = Some((
+                        conf,
+                        yr,
+                        title.to_string(),
+                        artist.to_string(),
+                        prov.to_string(),
+                        label.to_string(),
+                    ));
+                }
+            }
+
+            for c in search_itunes(&client, &query, "us", "itunes_us", "iTunes US").await {
+                consider_cand(item, &mut best, &c.title, &c.artist, c.year, &c.provider, &c.provider_label);
+            }
+
+            if best.as_ref().map(|b| b.0 < 0.78).unwrap_or(true)
+                && !BATCH_YEAR_CANCEL.load(Ordering::SeqCst)
+            {
+                for c in search_itunes(&client, &item.album_title, "jp", "itunes_jp", "iTunes JP").await {
+                    consider_cand(item, &mut best, &c.title, &c.artist, c.year, &c.provider, &c.provider_label);
+                }
+            }
+
+            if best.as_ref().map(|b| b.0 < 0.78).unwrap_or(true)
+                && !BATCH_YEAR_CANCEL.load(Ordering::SeqCst)
+            {
+                let artist_opt = if generic_art {
+                    None
+                } else {
+                    Some(item.album_artist.as_str())
+                };
+                if let Ok(Ok(releases)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    crate::discogs::search_collection_releases(
+                        &item.album_title,
+                        artist_opt,
+                        discogs_token.as_deref(),
+                    ),
+                )
+                .await
+                {
+                    for r in releases {
+                        let label = if r.provider == "discogs" {
+                            "Discogs"
+                        } else {
+                            "MusicBrainz"
+                        };
+                        consider_cand(
+                            item,
+                            &mut best,
+                            &r.title,
+                            &r.album_artist,
+                            r.year.map(|y| y as i32),
+                            &r.provider,
+                            label,
+                        );
+                    }
+                }
+            }
+
+            if best.as_ref().map(|b| b.0 < 0.78).unwrap_or(true)
+                && !BATCH_YEAR_CANCEL.load(Ordering::SeqCst)
+            {
+                for c in search_internet_archive(&client, &item.album_title, None).await {
+                    let slug_title = c.id.replace(['-', '_'], " ");
+                    let slug_conf = score_year_candidate(
+                        &item.album_title,
+                        &item.album_artist,
+                        &slug_title,
+                        &c.artist,
+                        c.year,
+                    );
+                    let title_conf = score_year_candidate(
+                        &item.album_title,
+                        &item.album_artist,
+                        &c.title,
+                        &c.artist,
+                        c.year,
+                    );
+                    let match_title = if slug_conf > title_conf {
+                        slug_title
+                    } else {
+                        c.title
+                    };
+                    consider_cand(
+                        item,
+                        &mut best,
+                        &match_title,
+                        &c.artist,
+                        c.year,
+                        &c.provider,
+                        &c.provider_label,
+                    );
+                }
+            }
+
+            if let Ok(mut g) = batch_year_lock().lock() {
+                g.processed_collections = idx + 1;
+                if let Some((conf, yr, mtitle, martist, prov, label)) = best {
+                    let hi = conf >= 0.78;
+                    g.matched_count += 1;
+                    if hi {
+                        g.high_confidence_count += 1;
+                    }
+                    g.matches.push(BatchYearMatch {
+                        collection_id: item.id.clone(),
+                        mount_root: item.mount_root.clone(),
+                        dir_path: item.dir_path.clone(),
+                        relative_dir: item.relative_dir.clone(),
+                        album_title: item.album_title.clone(),
+                        album_artist: item.album_artist.clone(),
+                        track_count: item.track_count,
+                        track_paths: item.track_paths.clone(),
+                        matched_year: yr,
+                        matched_title: mtitle,
+                        matched_artist: martist,
+                        provider: prov,
+                        provider_label: label,
+                        confidence: conf,
+                        high_confidence: hi,
+                    });
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        if let Ok(mut g) = batch_year_lock().lock() {
+            g.active = false;
+            g.message = format!(
+                "Completed Batch Year Lookup ({}/{} collections) — {} matched ({} high-confidence).",
+                g.processed_collections,
+                g.total_collections,
+                g.matched_count,
+                g.high_confidence_count
+            );
+        }
+    });
+
+    initial
 }
 
 #[cfg(test)]
@@ -1166,5 +1672,158 @@ mod tests {
         assert_eq!(sg.len(), 1);
         assert_eq!(sg[0].id, "2");
         assert_eq!(sg[0].resolution_hint.as_deref(), Some("1024×1024 Square Grid"));
+    }
+
+    #[test]
+    fn classifies_year_status_and_scores_year_candidates() {
+        let mut tracks = Vec::new();
+        // Missing year collection
+        let mut m1 = mk_rec("Band X/NoYear", "01.m4a", "No Year Album", "Band X", 1, Some("aaaa"));
+        m1.release_year = None;
+        let mut m2 = mk_rec("Band X/NoYear", "02.m4a", "No Year Album", "Band X", 2, Some("aaaa"));
+        m2.release_year = None;
+        tracks.extend([m1, m2]);
+
+        // Partial year collection (1 has 2005, 1 missing)
+        let mut p1 = mk_rec("Band Y/PartialYear", "01.m4a", "Partial Year", "Band Y", 1, Some("bbbb"));
+        p1.release_year = Some(2005);
+        let mut p2 = mk_rec("Band Y/PartialYear", "02.m4a", "Partial Year", "Band Y", 2, Some("bbbb"));
+        p2.release_year = None;
+        tracks.extend([p1, p2]);
+
+        // Mixed year collection (2 have 1999, 1 has 2010)
+        let mut x1 = mk_rec("Band Z/MixedYear", "01.m4a", "Mixed Year", "Band Z", 1, Some("cccc"));
+        x1.release_year = Some(1999);
+        let mut x2 = mk_rec("Band Z/MixedYear", "02.m4a", "Mixed Year", "Band Z", 2, Some("cccc"));
+        x2.release_year = Some(1999);
+        let mut x3 = mk_rec("Band Z/MixedYear", "03.m4a", "Mixed Year", "Band Z", 3, Some("cccc"));
+        x3.release_year = Some(2010);
+        tracks.extend([x1, x2, x3]);
+
+        // Clean year collection
+        let ok1 = mk_rec("Band W/CleanYear", "01.m4a", "Clean Year", "Band W", 1, Some("dddd"));
+        tracks.push(ok1);
+
+        let rep = build_collections_catalog(&tracks);
+        assert_eq!(rep.missing_year_collections, 1);
+        assert_eq!(rep.partial_year_collections, 1);
+        assert_eq!(rep.mixed_year_collections, 1);
+        assert_eq!(rep.ok_year_collections, 1);
+
+        let mixed = rep
+            .collections
+            .iter()
+            .find(|c| c.album_title == "Mixed Year")
+            .unwrap();
+        assert_eq!(mixed.year_status, "mixed");
+        assert_eq!(mixed.release_year, Some(1999));
+        assert_eq!(mixed.distinct_years, vec![1999, 2010]);
+        assert_eq!(mixed.year_outlier_track_paths.len(), 1);
+        assert!(mixed.year_outlier_track_paths[0].ends_with("03.m4a"));
+
+        let missing_filtered =
+            filter_and_paginate_catalog(rep.clone(), "missing_year", "", "tracks_desc", 50, 0);
+        assert_eq!(missing_filtered.filtered_total, 1);
+        assert_eq!(missing_filtered.collections[0].album_title, "No Year Album");
+
+        let mixed_filtered =
+            filter_and_paginate_catalog(rep.clone(), "mixed_year", "", "tracks_desc", 50, 0);
+        assert_eq!(mixed_filtered.filtered_total, 2);
+
+        let needs_filtered =
+            filter_and_paginate_catalog(rep, "needs_year", "", "tracks_desc", 50, 0);
+        assert_eq!(needs_filtered.filtered_total, 3);
+
+        // Year candidate confidence scoring
+        let exact = score_year_candidate(
+            "Sample Studio Album",
+            "Example Band",
+            "Sample Studio Album",
+            "Example Band",
+            Some(2004),
+        );
+        assert!(exact >= 0.99);
+
+        let ost = score_year_candidate(
+            "Orbital Drift Soundtrack",
+            "Orbital Drift Soundtrack",
+            "Orbital Drift Soundtrack",
+            "Game Composer",
+            Some(2020),
+        );
+        assert!(ost >= 0.78);
+
+        assert_eq!(
+            score_year_candidate("Sample Studio Album", "Example Band", "Unrelated Record", "Other Artist", Some(2004)),
+            0.0
+        );
+        assert_eq!(
+            score_year_candidate("Sample Studio Album", "Example Band", "Sample Studio Album", "Example Band", Some(1700)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn parses_internet_archive_urls_docs_cover_files_and_strips_artist_prefix() {
+        assert_eq!(
+            parse_archive_org_identifier("https://archive.org/details/sample-ost-2009?tab=1#reviews"),
+            Some("sample-ost-2009".to_string())
+        );
+        assert_eq!(
+            parse_archive_org_identifier("https://archive.org/metadata/sample_ost_id/"),
+            Some("sample_ost_id".to_string())
+        );
+        assert_eq!(parse_archive_org_identifier("Sample Game Soundtrack"), None);
+
+        assert_eq!(
+            strip_leading_artist_from_query(
+                "Game Studio Sample Game Original Soundtrack",
+                Some("Game Studio"),
+            ),
+            Some("Sample Game Original Soundtrack".to_string())
+        );
+        assert_eq!(
+            strip_leading_artist_from_query("Sample Game Original Soundtrack", Some("Game Studio")),
+            None
+        );
+
+        let search_json = serde_json::json!({
+            "response": {
+                "docs": [{
+                    "identifier": "sample-game-ost",
+                    "title": "Sample Game Original Soundtrack",
+                    "creator": ["Composer A", "Composer B"],
+                    "year": 2009,
+                    "date": "2009-12-16T00:00:00Z"
+                }]
+            }
+        });
+        let docs = parse_archive_search_docs(&search_json);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].provider, "internet_archive");
+        assert_eq!(docs[0].year, Some(2009));
+        assert_eq!(docs[0].artist, "Composer A, Composer B");
+        assert_eq!(
+            docs[0].thumb_url,
+            "https://archive.org/services/img/sample-game-ost"
+        );
+        assert_eq!(
+            docs[0].web_url.as_deref(),
+            Some("https://archive.org/details/sample-game-ost")
+        );
+
+        let files_json = serde_json::json!({
+            "result": [
+                { "name": "__ia_thumb.jpg", "size": "20817", "format": "Item Tile" },
+                { "name": "cover_thumb.jpg", "size": "11475", "format": "JPEG Thumb" },
+                { "name": "Front Cover.jpg", "size": "252411", "format": "JPEG" }
+            ]
+        });
+        let picked = pick_best_archive_cover_file("sample-game-ost", &files_json).unwrap();
+        assert_eq!(
+            picked.0,
+            "https://archive.org/download/sample-game-ost/Front%20Cover.jpg"
+        );
+        assert_eq!(picked.1.as_deref(), Some("246 KB Archive"));
     }
 }

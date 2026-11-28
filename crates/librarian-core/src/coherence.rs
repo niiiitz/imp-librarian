@@ -69,8 +69,11 @@ pub fn translate_japanese_music_terms_to_english(raw: &str) -> Option<String> {
     }
     let mut out = raw.trim().to_string();
 
-    // Generic Japanese soundtrack & compilation terms
+    // Generic Japanese soundtrack & compilation terms (longest phrases first)
     let replacements: &[(&str, &str)] = &[
+        ("オリジナル・ゲーム・サウンドトラック", "Original Game Soundtrack"),
+        ("オリジナル・ゲーム・サントラ", "Original Game Soundtrack"),
+        ("オリジナルゲームサントラ", "Original Game Soundtrack"),
         ("オリジナル・サウンドトラック", "Original Soundtrack"),
         ("オリジナルサウンドトラック", "Original Soundtrack"),
         ("サウンド・コレクション", "Sound Collection"),

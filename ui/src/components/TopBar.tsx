@@ -9,6 +9,7 @@ interface TopBarProps {
   onScanFolder: (path: string) => void;
   onProbeMounts: () => void;
   onOpenEmptyFolders: () => void;
+  onInspectNowPlaying?: (uri: string) => void;
 }
 
 function mountBadgeClass(health: MountStateRecord['health']): string {
@@ -30,6 +31,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onScanFolder,
   onProbeMounts,
   onOpenEmptyFolders,
+  onInspectNowPlaying,
 }) => {
   const [keysModalOpen, setKeysModalOpen] = useState(false);
   const [discogsInput, setDiscogsInput] = useState('');
@@ -39,6 +41,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [keysFeedback, setKeysFeedback] = useState<string | null>(null);
 
   const imp = status?.imp;
+  const syncDelta =
+    imp && imp.cache_health.total_tracks > (status?.cached_tracks ?? 0)
+      ? imp.cache_health.total_tracks - (status?.cached_tracks ?? 0)
+      : 0;
+  const loadedOrPlayingUri = imp?.current_track_uri ?? imp?.active_playing_uri ?? null;
+  const activeLocalUri =
+    loadedOrPlayingUri && loadedOrPlayingUri.startsWith('file://')
+      ? loadedOrPlayingUri
+      : null;
   const impLabel =
     imp?.mode === 'v2'
       ? `Imp Connected (v2 · ${imp.imp_version ?? '1.1.2+'})`
@@ -153,8 +164,35 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button className="btn" onClick={handleChooseFolder} disabled={syncing}>
             Add / Scan Folder
           </button>
-          <button className="btn primary" onClick={onSyncSnapshot} disabled={syncing}>
-            {syncing ? 'Syncing…' : 'Rescan / Sync Snapshot'}
+          {activeLocalUri && onInspectNowPlaying && (
+            <button
+              className="btn"
+              style={{
+                borderColor: 'rgba(46, 196, 182, 0.5)',
+                color: '#5eead4',
+                background: 'rgba(46, 196, 182, 0.12)',
+              }}
+              title={`Inspect track currently playing in Imp:\n${decodeURIComponent(activeLocalUri.replace(/^file:\/\//, ''))}`}
+              onClick={() => onInspectNowPlaying(activeLocalUri)}
+            >
+              Inspect Now Playing
+            </button>
+          )}
+          <button
+            className="btn primary"
+            onClick={onSyncSnapshot}
+            disabled={syncing}
+            title={
+              syncDelta > 0
+                ? `Imp reports ~${syncDelta.toLocaleString()} more track(s) than librarian.db — click to sync`
+                : 'Rescan mounts and sync snapshot from Imp'
+            }
+          >
+            {syncing
+              ? 'Syncing…'
+              : syncDelta > 0
+                ? `Rescan / Sync Snapshot (+${syncDelta.toLocaleString()})`
+                : 'Rescan / Sync Snapshot'}
           </button>
         </div>
       </header>

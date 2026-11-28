@@ -14,8 +14,9 @@ use librarian_core::apply::{
 use librarian_core::artist_containers::scan_artist_containers;
 use librarian_core::artwork_audit::{
     build_collections_catalog, detect_cover_image_mime, fetch_remote_cover_image,
-    filter_and_paginate_catalog, resolve_steamgriddb_api_key, search_multi_source_covers,
-    stage_data_url_cover_image,
+    filter_and_paginate_catalog, get_batch_year_lookup_progress, resolve_steamgriddb_api_key,
+    search_multi_source_covers, stage_data_url_cover_image, start_batch_year_lookup,
+    stop_batch_year_lookup,
 };
 use librarian_core::coherence::scan_collection_coherence;
 use librarian_core::consolidation::{
@@ -24,7 +25,7 @@ use librarian_core::consolidation::{
 use librarian_core::db::{LibrarianDb, MountStateRecord, TrackQueryFilter};
 use librarian_core::discogs::{
     build_collection_enrichment_preview, fetch_catalog_release_detail,
-    get_deep_catalog_scan_progress, resolve_discogs_token, run_deep_catalog_scan,
+    get_deep_catalog_scan_progress, resolve_discogs_token, run_deep_catalog_scan_with_summary,
     search_collection_releases, start_background_deep_catalog_scan, stop_deep_catalog_scan,
 };
 use librarian_core::identity::{
@@ -46,12 +47,31 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tower_http::cors::CorsLayer;
+
+pub type FocusWindowHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: LibrarianDb,
     pub bridge: ImpBridgeClient,
+    pub on_focus_window: Option<FocusWindowHook>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FocusTrackRequest {
+    pub seq: u64,
+    pub target_tab: String,
+    pub track: librarian_core::db::LocalTrackRecord,
+}
+
+static PENDING_FOCUS_TRACK: OnceLock<Mutex<Option<FocusTrackRequest>>> = OnceLock::new();
+static FOCUS_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn pending_focus_lock() -> &'static Mutex<Option<FocusTrackRequest>> {
+    PENDING_FOCUS_TRACK.get_or_init(|| Mutex::new(None))
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -84,6 +104,18 @@ pub fn build_router(state: AppState) -> Router {
             "/api/collections/search-covers",
             post(collections_search_covers_handler),
         )
+        .route(
+            "/api/collections/year-lookup/start",
+            post(collections_year_lookup_start_handler),
+        )
+        .route(
+            "/api/collections/year-lookup/status",
+            get(collections_year_lookup_status_handler),
+        )
+        .route(
+            "/api/collections/year-lookup/stop",
+            post(collections_year_lookup_stop_handler),
+        )
         .route("/api/collections/lookup", post(collections_lookup_handler))
         .route(
             "/api/collections/preview-release",
@@ -110,6 +142,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tracks/tags", get(track_tags_handler))
         .route("/api/tracks/audio", get(track_audio_handler))
         .route("/api/tracks/identify", post(track_identify_handler))
+        .route("/api/tracks/resolve", post(track_resolve_handler))
+        .route("/api/focus-track", post(focus_track_handler))
+        .route("/api/focus-track/pending", get(focus_track_pending_handler))
         .route("/api/identity/batch/start", post(batch_identify_start_handler))
         .route("/api/identity/batch/status", get(batch_identify_status_handler))
         .route("/api/identity/batch/stop", post(batch_identify_stop_handler))
@@ -586,6 +621,7 @@ async fn collections_preview_release_handler(
 
 #[derive(Deserialize, Default)]
 struct CollectionsDeepScanBody {
+    #[serde(alias = "query")]
     artist_filter: Option<String>,
     max_artists: Option<usize>,
     discogs_token: Option<String>,
@@ -600,7 +636,7 @@ async fn collections_deep_scan_handler(
         Err(e) => return Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     };
     let max_artists = body.max_artists.unwrap_or(5).clamp(1, 25);
-    match run_deep_catalog_scan(
+    match run_deep_catalog_scan_with_summary(
         &all_tracks,
         body.artist_filter.as_deref(),
         max_artists,
@@ -608,9 +644,10 @@ async fn collections_deep_scan_handler(
     )
     .await
     {
-        Ok(recommendations) => Json(serde_json::json!({
+        Ok((recommendations, summary)) => Json(serde_json::json!({
             "ok": true,
             "recommendations": recommendations,
+            "summary": summary,
         })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     }
@@ -1292,5 +1329,276 @@ async fn collections_search_covers_handler(
     }))
 }
 
+#[derive(Deserialize, Default)]
+struct CollectionsYearLookupStartBody {
+    max_collections: Option<usize>,
+    search: Option<String>,
+    discogs_token: Option<String>,
+}
+
+async fn collections_year_lookup_start_handler(
+    State(state): State<AppState>,
+    Json(body): Json<CollectionsYearLookupStartBody>,
+) -> impl IntoResponse {
+    let tracks = match state.db.list_all_tracks() {
+        Ok(t) => t,
+        Err(e) => return Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+    };
+    let max_collections = body.max_collections.unwrap_or(50).clamp(1, 200);
+    let progress = start_batch_year_lookup(
+        tracks,
+        max_collections,
+        body.search,
+        body.discogs_token,
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "progress": progress,
+    }))
+}
+
+async fn collections_year_lookup_status_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "progress": get_batch_year_lookup_progress(),
+    }))
+}
+
+async fn collections_year_lookup_stop_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "progress": stop_batch_year_lookup(),
+    }))
+}
+
 #[allow(dead_code)]
 fn _unused_mount_record(_r: MountStateRecord) {}
+
+#[derive(Deserialize)]
+struct TrackResolveBody {
+    #[serde(alias = "uri")]
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct FocusTrackBody {
+    #[serde(alias = "uri")]
+    path: String,
+    target_tab: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct FocusPendingQuery {
+    after_seq: Option<u64>,
+}
+
+/// Looks up a track by path or `file://` URI in `librarian.db` (across NFC/NFD Unicode forms),
+/// falling back to probing tags directly from disk and importing into `local_index_cache`.
+pub fn resolve_or_import_track(
+    db: &LibrarianDb,
+    raw: &str,
+) -> Result<(librarian_core::db::LocalTrackRecord, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Track path or URI must not be empty");
+    }
+    let local_path = librarian_core::uri_to_local_path(trimmed).unwrap_or_else(|| trimmed.to_string());
+    if let Some(existing) = db.find_track_by_path_unicode(&local_path)? {
+        return Ok((existing, false));
+    }
+
+    let disk_path = resolve_existing_unicode_path(Path::new(&local_path))
+        .ok_or_else(|| anyhow::anyhow!("Audio file not found on disk: {local_path}"))?;
+    if !disk_path.is_file() {
+        anyhow::bail!("Target is not a file: {}", disk_path.display());
+    }
+
+    let snap = librarian_core::tagging::read_track_tags_fast(&disk_path)?;
+    let meta = std::fs::metadata(&disk_path).ok();
+    let file_size = meta.as_ref().map(|m| m.len() as i64);
+    let file_mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+
+    let disk_path_str = disk_path.to_string_lossy().to_string();
+    let mounts = db.list_mount_states().unwrap_or_default();
+    let mount_root = mounts
+        .iter()
+        .filter(|m| !m.mount_root.is_empty() && disk_path_str.starts_with(&m.mount_root))
+        .max_by_key(|m| m.mount_root.len())
+        .map(|m| m.mount_root.clone())
+        .unwrap_or_else(|| {
+            disk_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+
+    let title = snap.title.unwrap_or_else(|| {
+        disk_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Title")
+            .to_string()
+    });
+    let artists_json = snap
+        .artist
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|a| serde_json::to_string(&vec![a]).unwrap_or_else(|_| "[]".to_string()))
+        .unwrap_or_else(|| "[]".to_string());
+
+    let rec = librarian_core::db::LocalTrackRecord {
+        uri: format!("file://{disk_path_str}"),
+        path: disk_path_str,
+        mount_root,
+        album_id: None,
+        title,
+        artists_json,
+        album_title: snap.album.unwrap_or_default(),
+        album_artist: snap.album_artist.or(snap.artist),
+        release_year: snap.year.map(|y| y as i32),
+        track_number: snap.track_number,
+        disc_number: snap.disc_number,
+        duration_ms: snap.duration_ms,
+        art_url: None,
+        art_hash: snap.art_hash,
+        codec: snap.codec,
+        file_mtime,
+        file_size,
+        source_origin: "direct_probe".to_string(),
+    };
+    db.upsert_single_track(&rec)?;
+    Ok((rec, true))
+}
+
+async fn track_resolve_handler(
+    State(state): State<AppState>,
+    Json(body): Json<TrackResolveBody>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    let raw = body.path;
+    let res = tokio::task::spawn_blocking(move || resolve_or_import_track(&db, &raw)).await;
+    match res {
+        Ok(Ok((track, imported_now))) => Json(serde_json::json!({
+            "ok": true,
+            "track": track,
+            "imported_now": imported_now,
+        })),
+        Ok(Err(e)) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn focus_track_handler(
+    State(state): State<AppState>,
+    Json(body): Json<FocusTrackBody>,
+) -> impl IntoResponse {
+    let db = state.db.clone();
+    let raw = body.path;
+    let target_tab = match body.target_tab.as_deref() {
+        Some("artwork") => "artwork".to_string(),
+        _ => "editor".to_string(),
+    };
+    let res = tokio::task::spawn_blocking(move || resolve_or_import_track(&db, &raw)).await;
+    match res {
+        Ok(Ok((track, imported_now))) => {
+            let seq = FOCUS_SEQ_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
+            let req = FocusTrackRequest {
+                seq,
+                target_tab,
+                track,
+            };
+            if let Ok(mut guard) = pending_focus_lock().lock() {
+                *guard = Some(req.clone());
+            }
+            if let Some(ref hook) = state.on_focus_window {
+                hook();
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "imported_now": imported_now,
+                "request": req,
+            }))
+        }
+        Ok(Err(e)) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn focus_track_pending_handler(Query(q): Query<FocusPendingQuery>) -> impl IntoResponse {
+    let after = q.after_seq.unwrap_or(0);
+    let pending = pending_focus_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|req| req.seq > after);
+    Json(serde_json::json!({
+        "ok": true,
+        "request": pending,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librarian_core::tagging::{write_track_tags_safe, TagPatch};
+
+    fn write_min_wav(path: &Path) {
+        let mut buf = Vec::with_capacity(44 + 320);
+        let sample_bytes: u32 = 320;
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + sample_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&16000u32.to_le_bytes());
+        buf.extend_from_slice(&32000u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&sample_bytes.to_le_bytes());
+        buf.resize(44 + sample_bytes as usize, 0);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn resolve_or_import_track_probes_unindexed_file_on_the_fly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "imp_lib_srv_test_{}",
+            librarian_core::now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = LibrarianDb::open(&tmp.join("srv_test.db")).unwrap();
+        let wav_path = tmp.join("02 Sample Tune.wav");
+        write_min_wav(&wav_path);
+        write_track_tags_safe(
+            &wav_path,
+            &TagPatch {
+                title: Some("Sample Tune".to_string()),
+                artist: Some("Sample Composer".to_string()),
+                album: Some("Sample Album".to_string()),
+                year: Some(1999),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        let uri = format!("file://{}", wav_path.display());
+        let (rec, imported_now) = resolve_or_import_track(&db, &uri).unwrap();
+        assert!(imported_now);
+        assert_eq!(rec.title, "Sample Tune");
+        assert_eq!(rec.album_title, "Sample Album");
+        assert_eq!(rec.release_year, Some(1999));
+
+        // Second lookup hits librarian.db cache immediately
+        let (rec2, imported_now2) = resolve_or_import_track(&db, &uri).unwrap();
+        assert!(!imported_now2);
+        assert_eq!(rec2.path, rec.path);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

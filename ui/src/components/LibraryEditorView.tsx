@@ -10,6 +10,7 @@ import {
   identifyTrack,
   LocalTrackRecord,
   revealPathInOs,
+  resolveTrackByPath,
   StagedOperationInput,
   startBatchIdentify,
   stopBatchIdentify,
@@ -21,9 +22,10 @@ import {
 
 interface LibraryEditorViewProps {
   onStage: (items: StagedOperationInput[]) => void;
+  focusedTrack?: { track: LocalTrackRecord; nonce: number } | null;
 }
 
-export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage }) => {
+export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage, focusedTrack }) => {
   const [search, setSearch] = useState('');
   const [tracks, setTracks] = useState<LocalTrackRecord[]>([]);
   const [total, setTotal] = useState(0);
@@ -36,6 +38,7 @@ export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage })
   const [loadingTags, setLoadingTags] = useState(false);
 
   const [identifying, setIdentifying] = useState(false);
+  const [resolvingPath, setResolvingPath] = useState(false);
   const [identityReport, setIdentityReport] = useState<TrackIdentityReport | null>(null);
   const [identityError, setIdentityError] = useState<string | null>(null);
   const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
@@ -176,6 +179,40 @@ export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage })
     }
   };
 
+  useEffect(() => {
+    if (!focusedTrack?.track) return;
+    const t = focusedTrack.track;
+    setTracks((prev) => (prev.some((x) => x.path === t.path) ? prev : [t, ...prev]));
+    void inspectSingleTrack(t);
+  }, [focusedTrack?.nonce]);
+
+  const isDirectPathQuery = useMemo(() => {
+    const q = search.trim();
+    return q.startsWith('/') || q.startsWith('file://') || /^[A-Za-z]:\\/.test(q);
+  }, [search]);
+
+  const handleOpenDirectPath = async () => {
+    const q = search.trim();
+    if (!q) return;
+    setResolvingPath(true);
+    setIdentityError(null);
+    try {
+      const res = await resolveTrackByPath(q);
+      if (!res.ok || !res.track) {
+        setIdentityError(res.error || 'Could not resolve track path');
+        return;
+      }
+      setTracks((prev) =>
+        prev.some((x) => x.path === res.track.path) ? prev : [res.track, ...prev],
+      );
+      await inspectSingleTrack(res.track);
+    } catch (e) {
+      setIdentityError(e instanceof Error ? e.message : 'Failed to open track path');
+    } finally {
+      setResolvingPath(false);
+    }
+  };
+
   const handleRunAcoustId = async () => {
     if (!inspectedTrack) return;
     setIdentifying(true);
@@ -311,11 +348,16 @@ export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage })
     }
   };
 
-  const applyCandidateToForm = (c: IdentityReleaseCandidate) => {
+  const applyCandidateToForm = (c: IdentityReleaseCandidate, useEnglish = false) => {
     setTitle(c.title);
-    setArtist(c.artist);
-    setAlbum(c.album);
-    setAlbumArtist(c.album_artist);
+    const chosenArtist = useEnglish ? c.english_artist || c.artist : c.artist;
+    const chosenAlbum = useEnglish ? c.english_album || c.album : c.album;
+    const chosenAlbumArtist = useEnglish
+      ? c.english_artist || c.album_artist || c.artist
+      : c.album_artist;
+    setArtist(chosenArtist);
+    setAlbum(chosenAlbum);
+    setAlbumArtist(chosenAlbumArtist);
     if (c.year) setYear(String(c.year));
     if (c.isrc) setIsrc(c.isrc);
   };
@@ -427,14 +469,29 @@ export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage })
         <div className="row-gap">
           <input
             className="input"
-            style={{ width: 250 }}
-            placeholder="Search title, artist, album, path…"
+            style={{ width: 270 }}
+            placeholder="Search title, artist, album, or paste /path or file://…"
             value={search}
             onChange={(e) => {
               setOffset(0);
               setSearch(e.target.value);
             }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && isDirectPathQuery) {
+                void handleOpenDirectPath();
+              }
+            }}
           />
+          {isDirectPathQuery && (
+            <button
+              className="btn primary"
+              disabled={resolvingPath}
+              onClick={() => void handleOpenDirectPath()}
+              title="Probe this exact path directly from disk even if not yet synced"
+            >
+              {resolvingPath ? 'Opening…' : 'Open Path'}
+            </button>
+          )}
           <button
             className="btn"
             disabled={offset === 0}
@@ -1036,10 +1093,28 @@ export const LibraryEditorView: React.FC<LibraryEditorViewProps> = ({ onStage })
                           <span className="pill">{c.release_kind}</span>
                           {c.year && <span className="pill">{c.year}</span>}
                         </div>
+                        {(c.english_album || c.english_artist) && (
+                          <div style={{ fontSize: 11, color: 'var(--accent)', marginTop: 2 }}>
+                            English: {c.english_album || c.album}
+                            {c.english_artist ? ` — ${c.english_artist}` : ''}
+                          </div>
+                        )}
                       </div>
-                      <button className="btn primary" style={{ padding: '3px 8px' }} onClick={() => applyCandidateToForm(c)}>
-                        Use
-                      </button>
+                      <div className="row-gap" style={{ gap: 4, flexShrink: 0 }}>
+                        {(c.english_album || c.english_artist) && (
+                          <button
+                            className="btn"
+                            style={{ padding: '3px 8px', fontSize: 11 }}
+                            onClick={() => applyCandidateToForm(c, true)}
+                            title="Populate the form with the English localized Album / Artist tags"
+                          >
+                            Use English
+                          </button>
+                        )}
+                        <button className="btn primary" style={{ padding: '3px 8px' }} onClick={() => applyCandidateToForm(c)}>
+                          Use
+                        </button>
+                      </div>
                     </div>
                     <div className="row-gap" style={{ flexWrap: 'wrap' }}>
                       {c.signals.map((sig) => (

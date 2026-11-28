@@ -2,7 +2,8 @@ use librarian_core::db::LibrarianDb;
 use librarian_core::imp_bridge::ImpBridgeClient;
 use librarian_core::librarian_data_dir;
 use librarian_server::{reveal_in_os_file_manager, spawn_server, AppState};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tauri::Manager;
 
 struct ServerEndpointState {
     base_url: Mutex<String>,
@@ -27,6 +28,9 @@ pub fn run() {
         )
         .init();
 
+    let app_handle_slot: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
+    let focus_handle_slot = Arc::clone(&app_handle_slot);
+
     let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
     let base_url = rt.block_on(async {
         let db_path = librarian_data_dir().join("librarian.db");
@@ -36,7 +40,25 @@ pub fn run() {
         let bridge = ImpBridgeClient::new(&imp_url);
         bridge.spawn_playback_guard_ws();
 
-        let addr = spawn_server(AppState { db, bridge }, 18899)
+        let state = AppState {
+            db,
+            bridge,
+            on_focus_window: Some(Arc::new(move || {
+                if let Ok(guard) = focus_handle_slot.lock() {
+                    if let Some(ref handle) = *guard {
+                        let win = handle
+                            .get_webview_window("main")
+                            .or_else(|| handle.webview_windows().into_values().next());
+                        if let Some(w) = win {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                }
+            })),
+        };
+        let addr = spawn_server(state, 18899)
             .await
             .expect("bind librarian-server");
         format!("http://{addr}")
@@ -45,6 +67,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            if let Ok(mut guard) = app_handle_slot.lock() {
+                *guard = Some(app.handle().clone());
+            }
+            Ok(())
+        })
         .manage(ServerEndpointState {
             base_url: Mutex::new(base_url),
         })

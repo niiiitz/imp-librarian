@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BatchYearLookupProgress,
+  BatchYearMatch,
   CollectionCatalogItem,
   CollectionsCatalogReport,
   CoverArtCandidate,
+  fetchBatchYearLookupStatus,
   fetchCollectionsCatalog,
   fetchRemoteCoverImage,
   getApiBaseUrl,
@@ -11,16 +14,34 @@ import {
   searchMultiSourceCovers,
   stageLocalCoverImage,
   StagedOperationInput,
+  startBatchYearLookup,
+  stopBatchYearLookup,
 } from '../api';
 
 interface CollectionsWorkbenchViewProps {
   onStage: (items: StagedOperationInput[]) => Promise<boolean | void> | void;
   refreshToken?: number;
   onCountsLoaded?: (issuesCount: number) => void;
+  initialSearch?: string;
+  initialSearchNonce?: number;
 }
 
-type CatalogFilter = 'missing' | 'mixed' | 'partial' | 'needs_art' | 'all' | 'ok';
+type CatalogFilter =
+  | 'missing'
+  | 'mixed'
+  | 'partial'
+  | 'needs_art'
+  | 'missing_year'
+  | 'mixed_year'
+  | 'all'
+  | 'ok';
 type CatalogSort = 'tracks_desc' | 'alpha';
+
+function isSoundtrackTitle(title: string): boolean {
+  return /soundtrack|\bost\b|gamerip|game rip|original sound|music works|music collection|sound selection/i.test(
+    title,
+  );
+}
 
 function statusPillClass(status: string): string {
   if (status === 'missing') return 'danger';
@@ -35,10 +56,27 @@ function statusLabel(c: CollectionCatalogItem): string {
   return 'Clean';
 }
 
+function yearTileLabel(c: CollectionCatalogItem): { text: string; warn: boolean } {
+  if (c.year_status === 'ok' && c.release_year) {
+    return { text: String(c.release_year), warn: false };
+  }
+  if (c.year_status === 'mixed') {
+    const label =
+      c.distinct_years.length > 0 ? c.distinct_years.join('/') : 'Mixed Years';
+    return { text: label, warn: true };
+  }
+  if (c.year_status === 'partial' && c.release_year) {
+    return { text: `${c.release_year} (${c.missing_year_count} missing yr)`, warn: true };
+  }
+  return { text: 'No Year', warn: true };
+}
+
 export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> = ({
   onStage,
   refreshToken = 0,
   onCountsLoaded,
+  initialSearch,
+  initialSearchNonce,
 }) => {
   const [apiBaseUrl, setApiBaseUrl] = useState<string>('http://127.0.0.1:18899');
   const [filter, setFilter] = useState<CatalogFilter>('missing');
@@ -52,6 +90,13 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [manualYearInput, setManualYearInput] = useState('');
+
+  // Batch Year Lookup panel state
+  const [batchPanelOpen, setBatchPanelOpen] = useState(false);
+  const [batchLimit, setBatchLimit] = useState<number>(50);
+  const [batchYearProgress, setBatchYearProgress] = useState<BatchYearLookupProgress | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
 
   // Multi-source cover search state
   const [lookupQuery, setLookupQuery] = useState('');
@@ -59,7 +104,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
   const [discogsAuthed, setDiscogsAuthed] = useState<boolean | null>(null);
   const [steamgriddbConfigured, setSteamgriddbConfigured] = useState<boolean | null>(null);
   const [providerFilter, setProviderFilter] = useState<
-    'all' | 'itunes' | 'deezer' | 'catalog' | 'steamgriddb'
+    'all' | 'itunes' | 'deezer' | 'internet_archive' | 'catalog' | 'steamgriddb'
   >('all');
   const [coverCandidates, setCoverCandidates] = useState<CoverArtCandidate[]>([]);
   const [vgmdbSearchUrl, setVgmdbSearchUrl] = useState<string | null>(null);
@@ -78,6 +123,48 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
   useEffect(() => {
     void getApiBaseUrl().then(setApiBaseUrl);
   }, []);
+
+  useEffect(() => {
+    const q = (initialSearch ?? '').trim();
+    if (!q) return;
+    setSearch(q);
+    setFilter('all');
+    setOffset(0);
+  }, [initialSearch, initialSearchNonce]);
+
+  useEffect(() => {
+    let mounted = true;
+    void fetchBatchYearLookupStatus()
+      .then((res) => {
+        if (mounted && res.ok) {
+          setBatchYearProgress(res.progress);
+          if (res.progress.active || res.progress.matches.length > 0) {
+            setBatchPanelOpen(true);
+          }
+        }
+      })
+      .catch(() => {
+        // ignore initial status error
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!batchYearProgress?.active) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchBatchYearLookupStatus();
+        if (res.ok) {
+          setBatchYearProgress(res.progress);
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [batchYearProgress?.active]);
 
   useEffect(() => {
     setOffset(0);
@@ -120,11 +207,16 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
 
   const handleSelectCollection = (c: CollectionCatalogItem) => {
     setSelectedId(c.id);
-    const artistPart =
-      c.album_artist && c.album_artist.toLowerCase() !== c.album_title.toLowerCase()
-        ? `${c.album_artist} `
-        : '';
-    setLookupQuery(`${artistPart}${c.album_title}`.trim());
+    setManualYearInput(c.release_year ? String(c.release_year) : '');
+    const lowerArt = c.album_artist.trim().toLowerCase();
+    const genericArt =
+      !lowerArt ||
+      lowerArt === 'various artists' ||
+      lowerArt === 'unknown artist' ||
+      lowerArt === 'soundtracks' ||
+      lowerArt === c.album_title.trim().toLowerCase() ||
+      isSoundtrackTitle(c.album_title);
+    setLookupQuery((genericArt ? c.album_title : `${c.album_artist} ${c.album_title}`).trim());
     setCoverCandidates([]);
     setProviderFilter('all');
     setVgmdbSearchUrl(`https://vgmdb.net/search?q=${encodeURIComponent(c.album_title)}`);
@@ -135,6 +227,111 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
     setCustomImageUrl('');
   };
 
+  const buildYearStageOps = (
+    mount_root: string,
+    album_title: string,
+    paths: string[],
+    year: number,
+    oldYearLabel: string,
+    sourceLabel: string,
+  ): StagedOperationInput[] =>
+    paths.map((p) => ({
+      kind: 'tag_edit',
+      mount_root,
+      old_path: p,
+      new_path: null,
+      tag_patch: { year },
+      tag_diffs: [
+        {
+          field: 'year',
+          old_value: oldYearLabel,
+          new_value: String(year),
+        },
+      ],
+      old_art_summary: null,
+      new_art_summary: null,
+      signals: [`Release Year (${sourceLabel}): ${album_title} -> ${year}`],
+    }));
+
+  const handleStageYearForCollection = async (
+    item: CollectionCatalogItem,
+    paths: string[],
+    year: number,
+    sourceLabel: string,
+  ) => {
+    if (!Number.isInteger(year) || year < 1900 || year > 2100) {
+      setLookupError('Please enter a valid 4-digit release year between 1900 and 2100.');
+      return;
+    }
+    if (paths.length === 0) return;
+    setLookupError(null);
+    const oldLabel =
+      item.distinct_years.length > 0 ? item.distinct_years.join(', ') : '(missing)';
+    const ops = buildYearStageOps(
+      item.mount_root,
+      item.album_title,
+      paths,
+      year,
+      oldLabel,
+      sourceLabel,
+    );
+    const ok = await onStage(ops);
+    if (ok !== false) {
+      setDrawerNotice(
+        `Staged release year ${year} (${sourceLabel}) for ${ops.length} track(s) in "${item.album_title}".`,
+      );
+    } else {
+      setDrawerNotice(null);
+      setLookupError('Failed to add release year batch to the Staging Queue.');
+    }
+  };
+
+  const handleStartBatchYear = async () => {
+    setBatchError(null);
+    setBatchPanelOpen(true);
+    try {
+      const res = await startBatchYearLookup({
+        max_collections: batchLimit,
+        search: search.trim() || undefined,
+      });
+      if (!res.ok) {
+        setBatchError(res.error || 'Failed to start batch year lookup');
+      } else {
+        setBatchYearProgress(res.progress);
+      }
+    } catch (e) {
+      setBatchError(e instanceof Error ? e.message : 'Failed to start batch year lookup');
+    }
+  };
+
+  const handleStopBatchYear = async () => {
+    try {
+      const res = await stopBatchYearLookup();
+      if (res.ok) setBatchYearProgress(res.progress);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStageBatchMatches = async (matches: BatchYearMatch[]) => {
+    if (matches.length === 0) return;
+    setBatchError(null);
+    const ops: StagedOperationInput[] = matches.flatMap((m) =>
+      buildYearStageOps(
+        m.mount_root,
+        m.album_title,
+        m.track_paths,
+        m.matched_year,
+        '(missing)',
+        `${m.provider_label} (${Math.round(m.confidence * 100)}%)`,
+      ),
+    );
+    const ok = await onStage(ops);
+    if (ok === false) {
+      setBatchError('Failed to stage matched release years.');
+    }
+  };
+
   const handleSearchCovers = async (item: CollectionCatalogItem) => {
     setSearchingCatalog(true);
     setLookupError(null);
@@ -142,17 +339,20 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
     setProviderFilter('all');
     const q = lookupQuery.trim() || item.album_title;
     const sameName = item.album_artist.toLowerCase() === item.album_title.toLowerCase();
+    const suppressArtist = sameName || isSoundtrackTitle(item.album_title);
     try {
       const res = await searchMultiSourceCovers({
         query: q,
-        artist: sameName ? undefined : item.album_artist,
+        artist: suppressArtist ? undefined : item.album_artist,
       });
       setDiscogsAuthed(res.result.discogs_authenticated);
       setSteamgriddbConfigured(res.result.steamgriddb_configured);
       setVgmdbSearchUrl(res.result.vgmdb_search_url);
       setCoverCandidates(res.result.candidates);
       if (res.result.candidates.length === 0) {
-        setLookupError('No covers matched across iTunes, Deezer, Discogs, or MusicBrainz. Try Search VGMdb ↗ or simplify the title.');
+        setLookupError(
+          'No covers matched across iTunes, Deezer, Internet Archive, Discogs, or MusicBrainz. Try simplifying the title, pasting an archive.org/details/... URL, or clicking VGMdb ↗.',
+        );
       }
     } catch (e) {
       setLookupError(e instanceof Error ? e.message : 'Cover search failed');
@@ -169,6 +369,9 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
     if (providerFilter === 'deezer') {
       return coverCandidates.filter((c) => c.provider === 'deezer');
     }
+    if (providerFilter === 'internet_archive') {
+      return coverCandidates.filter((c) => c.provider === 'internet_archive');
+    }
     if (providerFilter === 'steamgriddb') {
       return coverCandidates.filter((c) => c.provider === 'steamgriddb');
     }
@@ -182,6 +385,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
     mime: string,
     sourceLabel: string,
     existingStagedPath?: string | null,
+    alsoYear?: number | null,
   ) => {
     setLookupError(null);
     let artPath = existingStagedPath ?? null;
@@ -195,6 +399,11 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
       setStagedArtPath(artPath);
     }
 
+    const validYear =
+      alsoYear != null && Number.isInteger(alsoYear) && alsoYear >= 1900 && alsoYear <= 2100
+        ? alsoYear
+        : null;
+
     const ops: StagedOperationInput[] = paths.map((p) => ({
       kind: 'art_embed',
       mount_root: item.mount_root,
@@ -204,19 +413,36 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
         artwork_file_path: artPath,
         artwork_mime: mime,
         write_folder_cover: writeFolderCover,
+        ...(validYear != null ? { year: validYear } : {}),
       },
-      tag_diffs: [],
+      tag_diffs:
+        validYear != null
+          ? [
+              {
+                field: 'year',
+                old_value:
+                  item.distinct_years.length > 0 ? item.distinct_years.join(', ') : '(missing)',
+                new_value: String(validYear),
+              },
+            ]
+          : [],
       old_art_summary:
         item.art_status === 'missing'
           ? 'No embedded artwork'
           : `${item.distinct_art_count} variant(s)`,
       new_art_summary: `${sourceLabel} (${mime})`,
-      signals: [`Collection Artwork Workbench: ${sourceLabel}`],
+      signals: [
+        validYear != null
+          ? `Collection Artwork + Year (${validYear}): ${sourceLabel}`
+          : `Collection Artwork Workbench: ${sourceLabel}`,
+      ],
     }));
     const ok = await onStage(ops);
     if (ok !== false) {
       setDrawerNotice(
-        `Staged cover artwork (${sourceLabel}) for ${ops.length} track(s) in "${item.album_title}".`,
+        validYear != null
+          ? `Staged cover artwork + year ${validYear} (${sourceLabel}) for ${ops.length} track(s) in "${item.album_title}".`
+          : `Staged cover artwork (${sourceLabel}) for ${ops.length} track(s) in "${item.album_title}".`,
       );
     } else {
       setDrawerNotice(null);
@@ -229,6 +455,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
     imageUrl: string,
     label: string,
     releaseKey?: string,
+    alsoYear?: number | null,
   ) => {
     setFetchingReleaseId(releaseKey ?? 'custom-url');
     setLookupError(null);
@@ -248,6 +475,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
         res.mime,
         label,
         res.staged_art_path,
+        alsoYear,
       );
     } catch (e) {
       setLookupError(e instanceof Error ? e.message : 'Image fetch failed');
@@ -349,10 +577,18 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
           }}
         >
           <div>
-            <div className="row-gap" style={{ marginBottom: 4 }}>
+            <div className="row-gap" style={{ marginBottom: 4, flexWrap: 'wrap' }}>
               <h2 style={{ margin: 0, fontSize: 16 }}>
-                Collections &amp; Artwork Workbench ({report?.total_collections ?? 0} folders)
+                Collections, Artwork &amp; Year Workbench ({report?.total_collections ?? 0} folders)
               </h2>
+              {report && (
+                <span
+                  className={`pill ${report.missing_year_collections === 0 ? 'ok' : 'warn'}`}
+                  title="Albums with a consistent embedded release year across all tracks"
+                >
+                  Years: {report.ok_year_collections}/{report.total_collections} tagged
+                </span>
+              )}
               {report && report.png_time_false_positives_filtered > 0 && (
                 <span
                   className="pill ok"
@@ -364,8 +600,8 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
             </div>
             <p className="muted" style={{ margin: 0, fontSize: 12 }}>
               Browse your library as album collections instead of a flat track list. Fix albums
-              missing art, unify outlier track covers to the majority cover, or embed artwork from
-              Discogs, MusicBrainz, URL, or drag-and-drop without altering track tags.
+              missing art or release year, unify outlier tracks, or stage artwork &amp; dates from
+              iTunes, Deezer, Discogs, MusicBrainz, URL, or drag-and-drop.
             </p>
           </div>
           <div className="row-gap">
@@ -384,6 +620,12 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
               <option value="tracks_desc">Sort: Most Tracks</option>
               <option value="alpha">Sort: Album A–Z</option>
             </select>
+            <button
+              className={`btn ${batchPanelOpen ? 'primary' : ''}`}
+              onClick={() => setBatchPanelOpen((v) => !v)}
+            >
+              {batchPanelOpen ? 'Hide Year Lookup' : 'Batch Lookup Missing Years'}
+            </button>
           </div>
         </div>
 
@@ -418,6 +660,19 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
             )
           </button>
           <button
+            className={`btn ${filter === 'missing_year' ? 'primary' : ''}`}
+            onClick={() => setFilter('missing_year')}
+          >
+            Missing Year ({report?.missing_year_collections ?? 0})
+          </button>
+          <button
+            className={`btn ${filter === 'mixed_year' ? 'primary' : ''}`}
+            onClick={() => setFilter('mixed_year')}
+          >
+            Partial / Mixed Year (
+            {(report?.partial_year_collections ?? 0) + (report?.mixed_year_collections ?? 0)})
+          </button>
+          <button
             className={`btn ${filter === 'all' ? 'primary' : ''}`}
             onClick={() => setFilter('all')}
           >
@@ -430,6 +685,158 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
             Clean Art ({report?.ok_collections ?? 0})
           </button>
         </div>
+
+        {batchPanelOpen && (
+          <div
+            style={{
+              marginTop: 12,
+              paddingTop: 12,
+              borderTop: '1px solid rgba(255,255,255,0.08)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div>
+                <strong style={{ fontSize: 13 }}>Batch Lookup Missing Release Years</strong>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Queries iTunes (US/JP) &amp; Discogs/MusicBrainz for albums missing a release year
+                  (honoring your current search box) and previews matches before staging.
+                </div>
+              </div>
+              <div className="row-gap">
+                <select
+                  className="input"
+                  value={batchLimit}
+                  onChange={(e) => setBatchLimit(Number(e.target.value))}
+                  disabled={batchYearProgress?.active}
+                >
+                  <option value={25}>Top 25 missing-year albums</option>
+                  <option value={50}>Top 50 missing-year albums</option>
+                  <option value={100}>Top 100 missing-year albums</option>
+                </select>
+                {batchYearProgress?.active ? (
+                  <button className="btn" onClick={() => void handleStopBatchYear()}>
+                    Stop ({batchYearProgress.processed_collections}/{batchYearProgress.total_collections})
+                  </button>
+                ) : (
+                  <button className="btn primary" onClick={() => void handleStartBatchYear()}>
+                    Start Batch Year Lookup
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {batchError && (
+              <div className="diff-box" style={{ color: '#fda4af', marginTop: 8 }}>
+                {batchError}
+              </div>
+            )}
+
+            {batchYearProgress &&
+              (batchYearProgress.active ||
+                batchYearProgress.processed_collections > 0 ||
+                batchYearProgress.matches.length > 0) && (
+                <div style={{ marginTop: 10 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      fontSize: 11.5,
+                      marginBottom: 6,
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>{batchYearProgress.message}</span>
+                    {batchYearProgress.high_confidence_count > 0 && (
+                      <button
+                        className="btn primary"
+                        style={{ fontSize: 11.5 }}
+                        onClick={() =>
+                          void handleStageBatchMatches(
+                            batchYearProgress.matches.filter((m) => m.high_confidence),
+                          )
+                        }
+                      >
+                        Stage All High-Confidence ({batchYearProgress.high_confidence_count})
+                      </button>
+                    )}
+                  </div>
+
+                  {batchYearProgress.matches.length > 0 && (
+                    <div
+                      style={{
+                        maxHeight: 230,
+                        overflowY: 'auto',
+                        border: '1px solid var(--border)',
+                        borderRadius: 6,
+                        background: '#11141c',
+                      }}
+                    >
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
+                        <thead>
+                          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--border)' }}>
+                            <th style={{ padding: '6px 8px' }}>Album</th>
+                            <th style={{ padding: '6px 8px' }}>Artist</th>
+                            <th style={{ padding: '6px 8px' }}>Tracks</th>
+                            <th style={{ padding: '6px 8px' }}>Year</th>
+                            <th style={{ padding: '6px 8px' }}>Source</th>
+                            <th style={{ padding: '6px 8px' }}>Confidence</th>
+                            <th style={{ padding: '6px 8px' }}>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {batchYearProgress.matches.map((m) => (
+                            <tr
+                              key={m.collection_id}
+                              style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}
+                            >
+                              <td style={{ padding: '5px 8px' }} title={m.matched_title}>
+                                {m.album_title}
+                              </td>
+                              <td style={{ padding: '5px 8px' }} className="muted">
+                                {m.album_artist}
+                              </td>
+                              <td style={{ padding: '5px 8px' }}>{m.track_count}</td>
+                              <td style={{ padding: '5px 8px', fontWeight: 700, color: 'var(--accent)' }}>
+                                {m.matched_year}
+                              </td>
+                              <td style={{ padding: '5px 8px' }}>{m.provider_label}</td>
+                              <td style={{ padding: '5px 8px' }}>
+                                <span
+                                  className={`pill ${m.high_confidence ? 'ok' : 'warn'}`}
+                                  style={{ fontSize: 10, padding: '1px 6px' }}
+                                >
+                                  {Math.round(m.confidence * 100)}%
+                                </span>
+                              </td>
+                              <td style={{ padding: '5px 8px' }}>
+                                <button
+                                  className="btn"
+                                  style={{ fontSize: 10.5, padding: '2px 8px' }}
+                                  onClick={() => void handleStageBatchMatches([m])}
+                                >
+                                  Stage Year
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+          </div>
+        )}
       </div>
 
       {loadError && (
@@ -570,7 +977,15 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                           {c.album_artist}
                         </div>
                         <div className="muted" style={{ fontSize: 10.5, marginTop: 2 }}>
-                          {c.track_count} tracks{c.release_year ? ` · ${c.release_year}` : ''}
+                          {c.track_count} tracks ·{' '}
+                          {(() => {
+                            const yl = yearTileLabel(c);
+                            return (
+                              <span style={yl.warn ? { color: '#fbbf24' } : undefined}>
+                                {yl.text}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -687,6 +1102,94 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                 {drawerNotice}
               </div>
             )}
+
+            {/* Section Y: Release Year Metadata */}
+            <div
+              style={{
+                marginBottom: 14,
+                paddingBottom: 12,
+                borderBottom: '1px solid rgba(255,255,255,0.08)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: 6,
+                  gap: 6,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <strong style={{ fontSize: 12.5 }}>Release Year</strong>
+                <span
+                  className={`pill ${statusPillClass(selectedCollection.year_status)}`}
+                  style={{ fontSize: 10 }}
+                >
+                  {selectedCollection.year_status === 'ok' && selectedCollection.release_year
+                    ? `${selectedCollection.release_year} (all ${selectedCollection.track_count} tracks)`
+                    : selectedCollection.year_status === 'missing'
+                      ? 'No release year'
+                      : `${selectedCollection.distinct_years.join(', ') || 'Partial'} (${selectedCollection.missing_year_count} missing)`}
+                </span>
+              </div>
+
+              {selectedCollection.year_outlier_track_paths.length > 0 &&
+                selectedCollection.release_year != null && (
+                  <button
+                    className="btn primary"
+                    style={{ width: '100%', marginBottom: 8 }}
+                    onClick={() =>
+                      void handleStageYearForCollection(
+                        selectedCollection,
+                        selectedCollection.year_outlier_track_paths,
+                        selectedCollection.release_year!,
+                        'Unify to majority year',
+                      )
+                    }
+                  >
+                    Unify {selectedCollection.year_outlier_track_paths.length} Missing/Outlier
+                    Track(s) to {selectedCollection.release_year}
+                  </button>
+                )}
+
+              <div className="row-gap">
+                <input
+                  className="input"
+                  type="number"
+                  min={1900}
+                  max={2100}
+                  style={{ width: 105 }}
+                  placeholder="YYYY"
+                  value={manualYearInput}
+                  onChange={(e) => setManualYearInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void handleStageYearForCollection(
+                        selectedCollection,
+                        selectedCollection.track_paths,
+                        Number(manualYearInput.trim()),
+                        'Manual Year',
+                      );
+                    }
+                  }}
+                />
+                <button
+                  className="btn"
+                  style={{ flex: 1 }}
+                  onClick={() =>
+                    void handleStageYearForCollection(
+                      selectedCollection,
+                      selectedCollection.track_paths,
+                      Number(manualYearInput.trim()),
+                      'Manual Year',
+                    )
+                  }
+                >
+                  Stage Year (All {selectedCollection.track_count} Tracks)
+                </button>
+              </div>
+            </div>
 
             {/* Section A: Existing Cover Variants & Majority Unifier */}
             {selectedCollection.art_variants.length > 0 && (
@@ -817,7 +1320,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                 }}
               >
                 <strong style={{ fontSize: 12.5 }}>
-                  Find Cover Art (iTunes · Deezer · Discogs · MB · SteamGridDB)
+                  Find Cover Art &amp; Release Year (iTunes · Deezer · Archive.org · Discogs · MB · SteamGridDB)
                 </strong>
                 {discogsAuthed !== null && (
                   <span
@@ -835,7 +1338,7 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                   style={{ flex: 1 }}
                   value={lookupQuery}
                   onChange={(e) => setLookupQuery(e.target.value)}
-                  placeholder="Album title, game name, or Discogs URL…"
+                  placeholder="Album title, game name, or Discogs / Archive.org URL…"
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void handleSearchCovers(selectedCollection);
                   }}
@@ -890,6 +1393,10 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                         [
                           'deezer',
                           `Deezer (${coverCandidates.filter((c) => c.provider === 'deezer').length})`,
+                        ],
+                        [
+                          'internet_archive',
+                          `Archive.org (${coverCandidates.filter((c) => c.provider === 'internet_archive').length})`,
                         ],
                         [
                           'catalog',
@@ -972,24 +1479,75 @@ export const CollectionsWorkbenchView: React.FC<CollectionsWorkbenchViewProps> =
                                 {r.artist}
                                 {r.year ? ` · ${r.year}` : ''}
                               </span>
+                              {r.web_url && (
+                                <a
+                                  href={r.web_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title="Open release page"
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: 'var(--accent)',
+                                    textDecoration: 'none',
+                                  }}
+                                >
+                                  ↗
+                                </a>
+                              )}
                             </div>
-                            <button
-                              className="btn primary"
-                              style={{ fontSize: 10.5, padding: '3px 8px' }}
-                              disabled={busy}
-                              onClick={() =>
-                                void handleStageRemoteCover(
-                                  selectedCollection,
-                                  r.cover_url,
-                                  `${r.provider_label} (${r.title})`,
-                                  key,
-                                )
-                              }
-                            >
-                              {busy
-                                ? 'Downloading…'
-                                : `Stage Cover (All ${selectedCollection.track_count} Tracks)`}
-                            </button>
+                            <div className="row-gap" style={{ flexWrap: 'wrap', gap: 5 }}>
+                              <button
+                                className="btn primary"
+                                style={{ fontSize: 10.5, padding: '3px 8px' }}
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleStageRemoteCover(
+                                    selectedCollection,
+                                    r.cover_url,
+                                    `${r.provider_label} (${r.title})`,
+                                    key,
+                                  )
+                                }
+                              >
+                                {busy
+                                  ? 'Downloading…'
+                                  : `Stage Cover (All ${selectedCollection.track_count} Tracks)`}
+                              </button>
+                              {r.year != null && (
+                                <button
+                                  className="btn"
+                                  style={{ fontSize: 10.5, padding: '3px 8px' }}
+                                  onClick={() =>
+                                    void handleStageYearForCollection(
+                                      selectedCollection,
+                                      selectedCollection.track_paths,
+                                      r.year!,
+                                      r.provider_label,
+                                    )
+                                  }
+                                >
+                                  Stage Year ({r.year})
+                                </button>
+                              )}
+                              {r.year != null && selectedCollection.year_status === 'missing' && (
+                                <button
+                                  className="btn"
+                                  style={{ fontSize: 10.5, padding: '3px 8px' }}
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleStageRemoteCover(
+                                      selectedCollection,
+                                      r.cover_url,
+                                      `${r.provider_label} (${r.title})`,
+                                      key,
+                                      r.year,
+                                    )
+                                  }
+                                >
+                                  Stage Cover + {r.year}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
                       );

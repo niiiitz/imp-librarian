@@ -90,21 +90,71 @@ fn nfd_str(s: &str) -> String {
     s.nfd().collect()
 }
 
-/// Resolves an on-disk path across NFC / NFD Unicode normalizations (crucial on macOS smbfs).
+/// Resolves an on-disk path across NFC / NFD Unicode normalizations (crucial on macOS smbfs),
+/// including mixed-form intermediate directory components via deepest-ancestor `read_dir` walk.
 pub fn resolve_existing_unicode_path(p: &Path) -> Option<PathBuf> {
     if p.exists() {
         return Some(p.to_path_buf());
     }
-    let s = p.to_str()?;
-    let nfd = PathBuf::from(nfd_str(s));
-    if nfd.exists() {
-        return Some(nfd);
+    if let Some(s) = p.to_str() {
+        let nfd = PathBuf::from(nfd_str(s));
+        if nfd.exists() {
+            return Some(nfd);
+        }
+        let nfc = PathBuf::from(nfc_str(s));
+        if nfc.exists() {
+            return Some(nfc);
+        }
     }
-    let nfc = PathBuf::from(nfc_str(s));
-    if nfc.exists() {
-        return Some(nfc);
+
+    // Mixed NFC/NFD fallback: walk down from the deepest existing ancestor resolving each segment.
+    let base = p
+        .ancestors()
+        .skip(1)
+        .find(|a| !a.as_os_str().is_empty() && a.exists())?;
+    let rel = p.strip_prefix(base).ok()?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(os_name) = comp else {
+            cur.push(comp);
+            continue;
+        };
+        let raw_name = os_name.to_string_lossy();
+        let direct = cur.join(os_name);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let nfd_try = cur.join(nfd_str(&raw_name));
+        if nfd_try.exists() {
+            cur = nfd_try;
+            continue;
+        }
+        let nfc_try = cur.join(nfc_str(&raw_name));
+        if nfc_try.exists() {
+            cur = nfc_try;
+            continue;
+        }
+        let want_nfc = nfc_str(&raw_name);
+        let want_lower = want_nfc.to_lowercase();
+        let mut matched: Option<PathBuf> = None;
+        let mut ci_fallback: Option<PathBuf> = None;
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for entry in rd.flatten() {
+                let entry_name = entry.file_name();
+                let entry_nfc = nfc_str(&entry_name.to_string_lossy());
+                if entry_nfc == want_nfc {
+                    matched = Some(entry.path());
+                    break;
+                }
+                if ci_fallback.is_none() && entry_nfc.to_lowercase() == want_lower {
+                    ci_fallback = Some(entry.path());
+                }
+            }
+        }
+        cur = matched.or(ci_fallback)?;
     }
-    None
+    cur.exists().then_some(cur)
 }
 
 fn is_junk_metadata_file(name: &str) -> bool {
@@ -1438,5 +1488,26 @@ mod tests {
             !composer_dir.exists(),
             "Vacated composer parent directory must be pruned automatically"
         );
+    }
+
+    #[test]
+    fn resolve_existing_unicode_path_handles_mixed_nfc_and_nfd_components() {
+        let tmp = TempDir::new().unwrap();
+        let nfc_artist = "サンプル音楽";
+        let nfd_album = "ケ\u{3099}ームサントラ";
+        let nfc_album = "ゲームサントラ";
+        let nfc_file = "01 デモ.wav";
+        let nfd_file = "01 テ\u{3099}モ.wav";
+
+        let dir_mixed = tmp.path().join(nfc_artist).join(nfd_album);
+        std::fs::create_dir_all(&dir_mixed).unwrap();
+        let actual_file = dir_mixed.join(nfc_file);
+        std::fs::write(&actual_file, b"ok").unwrap();
+
+        // Query with NFC album + NFD filename (cross-form mismatch on both segments)
+        let mixed_query = tmp.path().join(nfc_artist).join(nfc_album).join(nfd_file);
+        let resolved = resolve_existing_unicode_path(&mixed_query)
+            .expect("should resolve mixed NFC/NFD components via read_dir fallback");
+        assert!(resolved.is_file());
     }
 }

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio_tungstenite::connect_async;
@@ -74,6 +75,8 @@ pub struct ImpConnectionStatus {
     pub imp_version: Option<String>,
     pub base_url: String,
     pub active_playing_uri: Option<String>,
+    #[serde(default)]
+    pub current_track_uri: Option<String>,
     pub cache_health: CacheHealthSummary,
     pub auth: AuthStatusSummary,
 }
@@ -152,7 +155,8 @@ pub struct SyncSnapshotReport {
 pub struct ImpBridgeClient {
     base_url: String,
     http: reqwest::Client,
-    active_playing_uri: Arc<RwLock<Option<String>>>,
+    loaded_track_uri: Arc<RwLock<Option<String>>>,
+    is_playing: Arc<AtomicBool>,
 }
 
 impl Default for ImpBridgeClient {
@@ -170,7 +174,8 @@ impl ImpBridgeClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
-            active_playing_uri: Arc::new(RwLock::new(None)),
+            loaded_track_uri: Arc::new(RwLock::new(None)),
+            is_playing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -178,14 +183,23 @@ impl ImpBridgeClient {
         &self.base_url
     }
 
+    pub fn current_track_uri(&self) -> Option<String> {
+        self.loaded_track_uri.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn active_playing_uri(&self) -> Option<String> {
-        self.active_playing_uri.read().ok().and_then(|g| g.clone())
+        if !self.is_playing.load(Ordering::Acquire) {
+            return None;
+        }
+        self.current_track_uri()
     }
 
     pub fn set_active_playing_uri(&self, uri: Option<String>) {
-        if let Ok(mut guard) = self.active_playing_uri.write() {
+        let playing = uri.is_some();
+        if let Ok(mut guard) = self.loaded_track_uri.write() {
             *guard = uri;
         }
+        self.is_playing.store(playing, Ordering::Release);
     }
 
     /// Spawns a background WebSocket listener to track Imp's active playing file URI.
@@ -195,7 +209,8 @@ impl ImpBridgeClient {
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
         let ws_url = format!("{ws_base}/ws");
-        let active_slot = Arc::clone(&self.active_playing_uri);
+        let loaded_slot = Arc::clone(&self.loaded_track_uri);
+        let playing_flag = Arc::clone(&self.is_playing);
 
         tokio::spawn(async move {
             loop {
@@ -204,11 +219,7 @@ impl ImpBridgeClient {
                         while let Some(msg) = stream.next().await {
                             match msg {
                                 Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
-                                    if let Some(uri) = extract_playing_uri_from_ws_event(&text) {
-                                        if let Ok(mut g) = active_slot.write() {
-                                            *g = uri;
-                                        }
-                                    }
+                                    apply_ws_playback_event(&text, &loaded_slot, &playing_flag);
                                 }
                                 Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => {
                                     break;
@@ -216,11 +227,16 @@ impl ImpBridgeClient {
                                 _ => {}
                             }
                         }
-                    }
-                    Err(_) => {
-                        if let Ok(mut g) = active_slot.write() {
+                        if let Ok(mut g) = loaded_slot.write() {
                             *g = None;
                         }
+                        playing_flag.store(false, Ordering::Release);
+                    }
+                    Err(_) => {
+                        if let Ok(mut g) = loaded_slot.write() {
+                            *g = None;
+                        }
+                        playing_flag.store(false, Ordering::Release);
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -238,6 +254,7 @@ impl ImpBridgeClient {
             imp_version,
             base_url: self.base_url.clone(),
             active_playing_uri: self.active_playing_uri(),
+            current_track_uri: self.current_track_uri(),
             cache_health,
             auth,
         }
@@ -678,27 +695,121 @@ pub fn append_pending_refresh_atomic(
     Ok(())
 }
 
-fn extract_playing_uri_from_ws_event(text: &str) -> Option<Option<String>> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WsPlaybackUpdate {
+    track_uri: Option<Option<String>>,
+    is_playing: Option<bool>,
+}
+
+fn extract_track_uri_field(val: &Value) -> Option<String> {
+    val.get("uri")
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_ws_playback_update(text: &str) -> Option<WsPlaybackUpdate> {
     let val: Value = serde_json::from_str(text).ok()?;
-    if let Some(track) = val.get("track").or_else(|| val.get("current_track")) {
-        if track.is_null() {
-            return Some(None);
+    let event_name = val.get("event").and_then(|e| e.as_str());
+    let data = val.get("data");
+
+    if let Some(track) = val
+        .get("track")
+        .or_else(|| val.get("current_track"))
+        .or_else(|| data.and_then(|d| d.get("current_track")))
+    {
+        let uri = if track.is_null() {
+            None
+        } else {
+            extract_track_uri_field(track)
+        };
+        let playing = val
+            .get("is_playing")
+            .and_then(|b| b.as_bool())
+            .or_else(|| {
+                data.and_then(|d| d.get("is_playing"))
+                    .and_then(|b| b.as_bool())
+            })
+            .unwrap_or(uri.is_some());
+        return Some(WsPlaybackUpdate {
+            track_uri: Some(uri),
+            is_playing: Some(playing),
+        });
+    }
+
+    match event_name {
+        Some("track_changed") => {
+            let uri = data
+                .and_then(|d| {
+                    d.get("metadata")
+                        .and_then(extract_track_uri_field)
+                        .or_else(|| d.get("track").and_then(extract_track_uri_field))
+                        .or_else(|| extract_track_uri_field(d))
+                })
+                .or_else(|| extract_track_uri_field(&val));
+            Some(WsPlaybackUpdate {
+                track_uri: Some(uri),
+                is_playing: None,
+            })
         }
-        return Some(
-            track
-                .get("uri")
-                .and_then(|u| u.as_str())
-                .map(ToOwned::to_owned),
-        );
+        Some("TrackChanged") => {
+            let uri = extract_track_uri_field(&val)
+                .or_else(|| data.and_then(extract_track_uri_field));
+            let playing = uri.is_some();
+            Some(WsPlaybackUpdate {
+                track_uri: Some(uri),
+                is_playing: Some(playing),
+            })
+        }
+        Some("playback_state_changed") => {
+            let playing = data
+                .and_then(|d| d.get("is_playing"))
+                .and_then(|b| b.as_bool())
+                .or_else(|| val.get("is_playing").and_then(|b| b.as_bool()))?;
+            Some(WsPlaybackUpdate {
+                track_uri: None,
+                is_playing: Some(playing),
+            })
+        }
+        Some("end_of_track") => Some(WsPlaybackUpdate {
+            track_uri: Some(None),
+            is_playing: Some(false),
+        }),
+        Some("queue_updated") => {
+            let empty_queue = data
+                .and_then(|d| d.get("queue"))
+                .and_then(|q| q.as_array())
+                .map(|q| q.is_empty())
+                .unwrap_or(false);
+            if empty_queue {
+                Some(WsPlaybackUpdate {
+                    track_uri: Some(None),
+                    is_playing: Some(false),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if val.get("event").and_then(|e| e.as_str()) == Some("TrackChanged") {
-        return Some(
-            val.get("uri")
-                .and_then(|u| u.as_str())
-                .map(ToOwned::to_owned),
-        );
+}
+
+fn apply_ws_playback_event(
+    text: &str,
+    loaded_slot: &RwLock<Option<String>>,
+    playing_flag: &AtomicBool,
+) {
+    if let Some(update) = extract_ws_playback_update(text) {
+        if let Some(uri) = update.track_uri {
+            if let Ok(mut g) = loaded_slot.write() {
+                *g = uri;
+            }
+        }
+        if let Some(playing) = update.is_playing {
+            playing_flag.store(playing, Ordering::Release);
+        }
     }
-    None
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -936,7 +1047,14 @@ pub fn scan_directory_into_db(
         db.load_mount_track_map(&root_str).unwrap_or_default();
     if let Ok((_, _, imp_tracks)) = read_only_imp_snapshot(&imp_data_dir().join("library.db")) {
         for t in imp_tracks {
-            if t.path.starts_with(&root_str) && !cached_by_path.contains_key(&t.path) {
+            if !t.path.starts_with(&root_str) {
+                continue;
+            }
+            if let Some(existing) = cached_by_path.get_mut(&t.path) {
+                if existing.release_year.is_none() && t.release_year.is_some() {
+                    existing.release_year = t.release_year;
+                }
+            } else {
                 let art_hash = extract_art_hash_from_url(t.art_url.as_deref());
                 let codec = Path::new(&t.path)
                     .extension()
@@ -1348,5 +1466,74 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].new_paths, vec!["/b.flac"]);
         assert_eq!(parsed[1].new_paths, vec!["/d.flac"]);
+    }
+
+    #[test]
+    fn ws_playback_guard_tracks_imp_snake_case_events_and_pause_clears_lock() {
+        let client = ImpBridgeClient::new("http://127.0.0.1:18888");
+        assert_eq!(client.active_playing_uri(), None);
+        assert_eq!(client.current_track_uri(), None);
+
+        // 1. Initial Imp StateSnapshot while playing Track A
+        let snapshot = r#"{
+            "kind": "state_snapshot",
+            "is_playing": true,
+            "current_track": { "uri": "file:///Music/ArtistA/01.mp3", "title": "One" }
+        }"#;
+        apply_ws_playback_event(snapshot, &client.loaded_track_uri, &client.is_playing);
+        assert_eq!(
+            client.active_playing_uri().as_deref(),
+            Some("file:///Music/ArtistA/01.mp3")
+        );
+        assert_eq!(
+            client.current_track_uri().as_deref(),
+            Some("file:///Music/ArtistA/01.mp3")
+        );
+
+        // 2. Switching to Track B via snake_case PlaybackEvent updates both active & current URI
+        let track_changed = r#"{
+            "kind": "event",
+            "event": "track_changed",
+            "data": {
+                "metadata": { "uri": "file:///Music/ArtistB/02.flac", "title": "Two" },
+                "position_ms": 0
+            }
+        }"#;
+        apply_ws_playback_event(track_changed, &client.loaded_track_uri, &client.is_playing);
+        assert_eq!(
+            client.active_playing_uri().as_deref(),
+            Some("file:///Music/ArtistB/02.flac")
+        );
+
+        // 3. Pausing clears active_playing_uri lock while keeping current_track_uri for TopBar
+        let paused = r#"{
+            "kind": "event",
+            "event": "playback_state_changed",
+            "data": { "is_playing": false, "position_ms": 4200 }
+        }"#;
+        apply_ws_playback_event(paused, &client.loaded_track_uri, &client.is_playing);
+        assert_eq!(client.active_playing_uri(), None);
+        assert_eq!(
+            client.current_track_uri().as_deref(),
+            Some("file:///Music/ArtistB/02.flac")
+        );
+
+        // 4. Resuming restores active_playing_uri on Track B
+        let resumed = r#"{
+            "kind": "event",
+            "event": "playback_state_changed",
+            "data": { "is_playing": true, "position_ms": 4200 }
+        }"#;
+        apply_ws_playback_event(resumed, &client.loaded_track_uri, &client.is_playing);
+        assert_eq!(
+            client.active_playing_uri().as_deref(),
+            Some("file:///Music/ArtistB/02.flac")
+        );
+
+        // 5. End of track clears both active guard and loaded URI
+        let eot = r#"{"kind":"event","event":"end_of_track","data":{"epoch":1}}"#;
+        apply_ws_playback_event(eot, &client.loaded_track_uri, &client.is_playing);
+        assert_eq!(client.active_playing_uri(), None);
+        assert_eq!(client.current_track_uri(), None);
     }
 }

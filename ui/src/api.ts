@@ -58,6 +58,7 @@ export interface ImpConnectionStatus {
   imp_version: string | null;
   base_url: string;
   active_playing_uri: string | null;
+  current_track_uri?: string | null;
   cache_health: {
     total_albums: number;
     total_tracks: number;
@@ -107,6 +108,8 @@ export interface IdentityReleaseCandidate {
   owned_tracks_on_release: number;
   contextual_score: number;
   signals: string[];
+  english_album?: string | null;
+  english_artist?: string | null;
 }
 
 export interface TrackIdentityReport {
@@ -446,6 +449,22 @@ export interface DeepCatalogRecommendation {
   operations: StagedOperationInput[];
 }
 
+export interface DeepCatalogScanSummary {
+  query?: string | null;
+  matched_tracks: number;
+  matched_artists: number;
+  matched_albums: number;
+  single_folder_cohesive_albums: number;
+  sample_matched_albums: string[];
+  note: string;
+}
+
+export interface FocusTrackRequest {
+  seq: number;
+  target_tab: 'editor' | 'artwork' | string;
+  track: LocalTrackRecord;
+}
+
 export interface DeepCatalogScanProgress {
   active: boolean;
   total_artists: number;
@@ -453,6 +472,7 @@ export interface DeepCatalogScanProgress {
   current_artist: string;
   message: string;
   recommendations: DeepCatalogRecommendation[];
+  summary?: DeepCatalogScanSummary | null;
 }
 
 export interface EmptyDirectoryEntry {
@@ -478,6 +498,10 @@ export interface CollectionCatalogItem {
   album_title: string;
   album_artist: string;
   release_year: number | null;
+  year_status: 'missing' | 'partial' | 'mixed' | 'ok' | string;
+  missing_year_count: number;
+  distinct_years: number[];
+  year_outlier_track_paths: string[];
   track_count: number;
   codecs: string[];
   art_status: 'missing' | 'partial' | 'mixed' | 'ok' | string;
@@ -497,9 +521,42 @@ export interface CollectionsCatalogReport {
   partial_art_collections: number;
   mixed_art_collections: number;
   ok_collections: number;
+  missing_year_collections: number;
+  partial_year_collections: number;
+  mixed_year_collections: number;
+  ok_year_collections: number;
   png_time_false_positives_filtered: number;
   filtered_total: number;
   collections: CollectionCatalogItem[];
+}
+
+export interface BatchYearMatch {
+  collection_id: string;
+  mount_root: string;
+  dir_path: string;
+  relative_dir: string;
+  album_title: string;
+  album_artist: string;
+  track_count: number;
+  track_paths: string[];
+  matched_year: number;
+  matched_title: string;
+  matched_artist: string;
+  provider: string;
+  provider_label: string;
+  confidence: number;
+  high_confidence: boolean;
+}
+
+export interface BatchYearLookupProgress {
+  active: boolean;
+  total_collections: number;
+  processed_collections: number;
+  matched_count: number;
+  high_confidence_count: number;
+  current_album: string;
+  message: string;
+  matches: BatchYearMatch[];
 }
 
 export interface CollectionsCatalogResponse {
@@ -518,7 +575,15 @@ export interface FetchRemoteCoverResponse {
 }
 
 export interface CoverArtCandidate {
-  provider: 'itunes_us' | 'itunes_jp' | 'deezer' | 'steamgriddb' | 'discogs' | 'musicbrainz' | string;
+  provider:
+    | 'itunes_us'
+    | 'itunes_jp'
+    | 'deezer'
+    | 'internet_archive'
+    | 'steamgriddb'
+    | 'discogs'
+    | 'musicbrainz'
+    | string;
   provider_label: string;
   id: string;
   title: string;
@@ -686,6 +751,27 @@ export const searchMultiSourceCovers = (params: {
     },
   );
 
+export const startBatchYearLookup = (params: {
+  max_collections?: number;
+  search?: string;
+  discogs_token?: string;
+}) =>
+  apiFetch<{ ok: boolean; progress: BatchYearLookupProgress; error?: string }>(
+    '/api/collections/year-lookup/start',
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    },
+  );
+
+export const fetchBatchYearLookupStatus = () =>
+  apiFetch<{ ok: boolean; progress: BatchYearLookupProgress }>('/api/collections/year-lookup/status');
+
+export const stopBatchYearLookup = () =>
+  apiFetch<{ ok: boolean; progress: BatchYearLookupProgress }>('/api/collections/year-lookup/stop', {
+    method: 'POST',
+  });
+
 export const lookupCollectionReleases = (params: {
   album: string;
   artist?: string;
@@ -722,13 +808,15 @@ export const runDeepCatalogScan = (params: {
   max_artists?: number;
   discogs_token?: string;
 }) =>
-  apiFetch<{ ok: boolean; recommendations: DeepCatalogRecommendation[]; error?: string }>(
-    '/api/collections/deep-scan',
-    {
-      method: 'POST',
-      body: JSON.stringify(params),
-    },
-  );
+  apiFetch<{
+    ok: boolean;
+    recommendations: DeepCatalogRecommendation[];
+    summary?: DeepCatalogScanSummary | null;
+    error?: string;
+  }>('/api/collections/deep-scan', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 
 export const startFullLibraryDeepScan = (params: {
   artist_filter?: string;
@@ -802,6 +890,20 @@ export const identifyTrack = (path: string, acoustid_api_key?: string) =>
     method: 'POST',
     body: JSON.stringify({ path, acoustid_api_key }),
   });
+
+export const resolveTrackByPath = (path: string) =>
+  apiFetch<{ ok: boolean; track: LocalTrackRecord; imported_now: boolean; error?: string }>(
+    '/api/tracks/resolve',
+    {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    },
+  );
+
+export const fetchPendingFocusTrack = (afterSeq: number) =>
+  apiFetch<{ ok: boolean; request: FocusTrackRequest | null }>(
+    `/api/focus-track/pending?after_seq=${encodeURIComponent(String(afterSeq))}`,
+  );
 
 export const startBatchIdentify = (params: {
   mode: 'selected' | 'unlabeled' | 'unmatched_rescue';

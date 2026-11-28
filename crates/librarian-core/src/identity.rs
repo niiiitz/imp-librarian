@@ -54,6 +54,10 @@ pub struct IdentityReleaseCandidate {
     pub owned_tracks_on_release: usize,
     pub contextual_score: i64,
     pub signals: Vec<String>,
+    #[serde(default)]
+    pub english_album: Option<String>,
+    #[serde(default)]
+    pub english_artist: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,8 +227,107 @@ pub fn resolve_acoustid_api_key(override_key: Option<&str>) -> Option<String> {
     None
 }
 
-/// Decodes up to 120 seconds of audio via `symphonia` and computes a Chromaprint preset_test2 fingerprint.
+/// Decodes up to 120 seconds of audio via `symphonia`, falling back to `ffmpeg` PCM decode if
+/// `symphonia` cannot parse an unusual container/MP3 header, and computes a Chromaprint preset_test2 fingerprint.
 pub fn compute_chromaprint_fingerprint(path: &Path) -> Result<ComputedFingerprint> {
+    let resolved = crate::apply::resolve_existing_unicode_path(path)
+        .unwrap_or_else(|| path.to_path_buf());
+    match compute_chromaprint_via_symphonia(&resolved) {
+        Ok(fp) => Ok(fp),
+        Err(symph_err) => {
+            if resolved.is_file() {
+                if let Ok(fp) = compute_chromaprint_via_ffmpeg(&resolved) {
+                    return Ok(fp);
+                }
+            }
+            Err(symph_err)
+        }
+    }
+}
+
+fn find_ffmpeg_binary() -> Option<&'static str> {
+    for cand in ["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if cand == "ffmpeg" {
+            if std::process::Command::new(cand)
+                .arg("-version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+            {
+                return Some(cand);
+            }
+        } else if Path::new(cand).is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn compute_chromaprint_via_ffmpeg(path: &Path) -> Result<ComputedFingerprint> {
+    let bin = find_ffmpeg_binary()
+        .ok_or_else(|| anyhow!("ffmpeg binary not available for PCM decode fallback"))?;
+    let out = std::process::Command::new(bin)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-t",
+            "120",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| anyhow!("Failed to invoke ffmpeg for Chromaprint fallback: {e}"))?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("ffmpeg PCM decode failed: {}", stderr.trim());
+    }
+
+    let config = Configuration::preset_test2();
+    let mut fingerprinter = Fingerprinter::new(&config);
+    fingerprinter
+        .start(44100, 2)
+        .map_err(|e| anyhow!("Chromaprint start failed: {e:?}"))?;
+
+    let sample_count = out.stdout.len() / 2;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in out.stdout.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    fingerprinter.consume(&samples);
+    fingerprinter.finish();
+
+    let raw = fingerprinter.fingerprint();
+    if raw.is_empty() {
+        anyhow::bail!("Audio too short to generate a Chromaprint fingerprint");
+    }
+    let decoded_sec = ((sample_count as f64) / (44100.0 * 2.0)).round() as u32;
+    let mut duration_sec = decoded_sec.max(1);
+    if let Ok(tags) = crate::tagging::read_track_tags_fast(path) {
+        let tag_sec = (tags.duration_ms / 1000) as u32;
+        if tag_sec > duration_sec {
+            duration_sec = tag_sec;
+        }
+    }
+
+    let compressed = FingerprintCompressor::from(&config).compress(raw);
+    let compressed_b64 = URL_SAFE_NO_PAD.encode(&compressed);
+    let short_hash = blake3::hash(&compressed).to_hex()[..16].to_string();
+
+    Ok(ComputedFingerprint {
+        duration_sec,
+        compressed_b64,
+        short_hash,
+    })
+}
+
+fn compute_chromaprint_via_symphonia(path: &Path) -> Result<ComputedFingerprint> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -446,6 +549,14 @@ pub async fn identify_track_with_context(
                 cands.push(c);
             }
             if !cands.is_empty() {
+                let err_str = e.to_string();
+                let is_enoent =
+                    err_str.contains("No such file or directory") || err_str.contains("os error 2");
+                let note_msg = if is_enoent {
+                    format!("Could not open path on SMB ({e}); resolved via folder & catalog metadata.")
+                } else {
+                    format!("Could not decode audio directly ({e}); resolved via folder & catalog metadata.")
+                };
                 return Ok(TrackIdentityReport {
                     path: path_str,
                     duration_sec: 0,
@@ -453,9 +564,7 @@ pub async fn identify_track_with_context(
                     acoustid_key_configured: true,
                     isrcs: Vec::new(),
                     candidates: cands,
-                    note: Some(format!(
-                        "macOS SMB driver cannot open NFD-decomposed filename directly ({e}); resolved via Artist/Album folder & MusicBrainz metadata!"
-                    )),
+                    note: Some(note_msg),
                 });
             }
             return Err(e);
@@ -506,6 +615,9 @@ pub async fn identify_track_with_context(
     let owned_album_counts = build_owned_album_counts(&all_owned);
 
     let mut candidates = parse_and_score_acoustid_candidates(&json, fp.duration_sec, &owned_album_counts);
+    for c in &mut candidates {
+        enrich_candidate_english_and_owned(c, &owned_album_counts);
+    }
 
     // Hydrate ISRCs from MusicBrainz WS2 for the top recording ID if present
     let mut isrcs = Vec::new();
@@ -523,8 +635,110 @@ pub async fn identify_track_with_context(
         }
     }
 
+    // Catalog Fallback (Discogs / MusicBrainz) + English Localization when AcoustID returns 0 hits
+    let mut catalog_fallback_used = false;
+    if candidates.is_empty() {
+        let local_snap = crate::tagging::read_track_tags_fast(&resolved).ok();
+        let db_rec = db
+            .find_track_by_path_unicode(&resolved.to_string_lossy())
+            .ok()
+            .flatten();
+        let cur_album = local_snap
+            .as_ref()
+            .and_then(|s| s.album.clone())
+            .or_else(|| db_rec.as_ref().map(|r| r.album_title.clone()))
+            .unwrap_or_default();
+        let cur_artist = local_snap
+            .as_ref()
+            .and_then(|s| s.album_artist.clone().or_else(|| s.artist.clone()))
+            .or_else(|| db_rec.as_ref().map(|r| r.effective_artist()))
+            .unwrap_or_default();
+        let cur_title = local_snap
+            .as_ref()
+            .and_then(|s| s.title.clone())
+            .or_else(|| db_rec.as_ref().map(|r| r.title.clone()))
+            .unwrap_or_else(|| {
+                resolved
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string()
+            });
+        let cur_track_no = local_snap
+            .as_ref()
+            .and_then(|s| s.track_number)
+            .or_else(|| db_rec.as_ref().and_then(|r| r.track_number));
+        let cur_disc_no = local_snap
+            .as_ref()
+            .and_then(|s| s.disc_number)
+            .or_else(|| db_rec.as_ref().and_then(|r| r.disc_number));
+
+        let clean_alb = cur_album.trim();
+        if !clean_alb.is_empty() && !clean_alb.eq_ignore_ascii_case("Unknown Album") {
+            let art_opt = (!cur_artist.trim().is_empty()
+                && !cur_artist.eq_ignore_ascii_case("Various Artists")
+                && !cur_artist.eq_ignore_ascii_case("Unknown Artist"))
+            .then_some(cur_artist.trim());
+
+            if let Ok(Ok(releases)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                crate::discogs::search_collection_releases(clean_alb, art_opt, None),
+            )
+            .await
+            {
+                for r in releases.into_iter().take(4) {
+                    catalog_fallback_used = true;
+                    let english_album = r.english_title.clone().or_else(|| {
+                        crate::coherence::translate_japanese_music_terms_to_english(&r.title)
+                    });
+                    let english_artist = r.english_artist.clone().or_else(|| {
+                        crate::coherence::translate_japanese_music_terms_to_english(&r.album_artist)
+                    });
+                    let mut signals = vec![format!("Catalog Match ({})", r.provider)];
+                    if let Some(ref eng) = english_album {
+                        if eng != &r.title {
+                            signals.push(format!("English title available: {eng}"));
+                        }
+                    }
+                    let mut cand = IdentityReleaseCandidate {
+                        title: cur_title.clone(),
+                        artist: if cur_artist.trim().is_empty() {
+                            r.album_artist.clone()
+                        } else {
+                            cur_artist.clone()
+                        },
+                        album: r.title,
+                        album_artist: r.album_artist,
+                        track_number: cur_track_no,
+                        track_total: r.track_count.map(|n| n as u32),
+                        disc_number: cur_disc_no,
+                        year: r.year,
+                        isrc: None,
+                        mb_recording_id: format!("catalog:{}:{}", r.provider, r.release_id),
+                        mb_release_id: (r.provider == "musicbrainz").then_some(r.release_id),
+                        release_kind: format!("Catalog Match ({})", r.provider),
+                        acoustid_score: 0.80,
+                        owned_tracks_on_release: 0,
+                        contextual_score: 80,
+                        signals,
+                        english_album,
+                        english_artist,
+                    };
+                    enrich_candidate_english_and_owned(&mut cand, &owned_album_counts);
+                    candidates.push(cand);
+                }
+                candidates.sort_by_key(|c| std::cmp::Reverse(c.contextual_score));
+            }
+        }
+    }
+
     let note = if candidates.is_empty() {
-        Some("Chromaprint computed, but AcoustID returned no high-confidence recording matches.".to_string())
+        Some("Chromaprint computed, but AcoustID & catalog lookups returned no matches.".to_string())
+    } else if catalog_fallback_used {
+        Some(format!(
+            "Chromaprint computed, no AcoustID recording match — found {} release match(es) via catalog lookup.",
+            candidates.len()
+        ))
     } else {
         None
     };
@@ -562,6 +776,39 @@ pub async fn identify_track_with_context(
         candidates,
         note,
     })
+}
+
+/// Populates optional English translations on an identity candidate and detects whether the user's
+/// library already contains tracks under the English album title.
+pub fn enrich_candidate_english_and_owned(
+    cand: &mut IdentityReleaseCandidate,
+    owned_album_counts: &HashMap<(String, String), usize>,
+) {
+    if cand.english_album.is_none() {
+        cand.english_album = crate::coherence::translate_japanese_music_terms_to_english(&cand.album);
+    }
+    if cand.english_artist.is_none() {
+        cand.english_artist =
+            crate::coherence::translate_japanese_music_terms_to_english(&cand.album_artist)
+                .or_else(|| crate::coherence::translate_japanese_music_terms_to_english(&cand.artist));
+    }
+    if let Some(ref eng_alb) = cand.english_album {
+        let eng_key = crate::consolidation::normalize_album_key(eng_alb);
+        if !eng_key.is_empty() {
+            let eng_owned = owned_album_counts
+                .get(&("*".to_string(), eng_key))
+                .copied()
+                .unwrap_or(0);
+            if eng_owned > 0 {
+                cand.owned_tracks_on_release = cand.owned_tracks_on_release.max(eng_owned);
+                cand.contextual_score += 25 + (eng_owned as i64 * 2).min(20);
+                let msg = format!("Matches existing English album in your library ({eng_owned} tracks)");
+                if !cand.signals.contains(&msg) {
+                    cand.signals.push(msg);
+                }
+            }
+        }
+    }
 }
 
 fn read_file_size_and_mtime(path: &Path) -> (i64, i64) {
@@ -792,7 +1039,8 @@ pub fn start_batch_identify(
             }
 
             // 2) Compute Chromaprint fingerprint on blocking pool (1 track at a time to protect SMB NAS)
-            let fp_path = path_buf.clone();
+            let fp_path = crate::apply::resolve_existing_unicode_path(&path_buf)
+                .unwrap_or_else(|| path_buf.clone());
             let fp_res =
                 tokio::task::spawn_blocking(move || compute_chromaprint_fingerprint(&fp_path))
                     .await;
@@ -1066,6 +1314,8 @@ fn infer_candidate_from_filename(
             owned_tracks_on_release: 0,
             contextual_score: 85,
             signals: vec![format!("Resolved from album folder '{}'", track.album_title)],
+            english_album: None,
+            english_artist: None,
         });
     }
 
@@ -1119,6 +1369,8 @@ fn infer_candidate_from_filename(
         owned_tracks_on_release: owned_on_release,
         contextual_score: 80,
         signals: vec![format!("Parsed from filename '{stem}'")],
+        english_album: None,
+        english_artist: None,
     })
 }
 
@@ -1273,6 +1525,8 @@ pub fn infer_second_pass_rescue_candidate(
             owned_tracks_on_release: owned,
             contextual_score: (score * 100.0).round() as i64,
             signals: vec![signal],
+            english_album: None,
+            english_artist: None,
         }
     };
 
@@ -1347,8 +1601,11 @@ pub fn infer_second_pass_rescue_candidate(
                 contextual_score: 115,
                 signals: vec![
                     format!("Inferred from parent folder '{art_name} / {alb_name}'"),
-                    "Note: File has NFD decomposed accent bytes on SMB server (macOS smbfs Errno 2 on direct open)".to_string(),
+                    "Inferred from parent folder structure (no AcoustID fingerprint match)"
+                        .to_string(),
                 ],
+                english_album: None,
+                english_artist: None,
             });
         }
     }
@@ -1626,6 +1883,8 @@ async fn search_musicbrainz_by_artist_and_title(
                 owned_tracks_on_release: owned,
                 contextual_score: ctx_score,
                 signals,
+                english_album: None,
+                english_artist: None,
             });
         }
     }
@@ -1821,6 +2080,8 @@ pub fn start_second_pass_unmatched_rescue(db: LibrarianDb) -> Result<BatchIdenti
                             "Preserved known Artist & Title; assigned clean album container"
                                 .to_string(),
                         ],
+                        english_album: None,
+                        english_artist: None,
                     });
                 }
             }
@@ -2119,6 +2380,8 @@ pub fn parse_and_score_acoustid_candidates(
                     owned_tracks_on_release: owned_on_release,
                     contextual_score,
                     signals,
+                    english_album: None,
+                    english_artist: None,
                 });
             }
         }
@@ -2379,5 +2642,72 @@ mod tests {
         assert_eq!(c2.title, "Crystal Chamber Theme");
         assert_eq!(c2.album, "Soundtrack (Rescued)");
         assert_eq!(c2.track_number, Some(15));
+    }
+
+    #[test]
+    fn rescue_omits_false_nfd_note_and_enriches_english_owned_albums() {
+        let track = LocalTrackRecord {
+            uri: "file:///Music/Example Composer/Sample Soundtrack/02 Track.mp3".to_string(),
+            path: "/Music/Example Composer/Sample Soundtrack/02 Track.mp3".to_string(),
+            mount_root: "/Music".to_string(),
+            album_id: None,
+            title: "Track".to_string(),
+            artists_json: r#"["Example Composer"]"#.to_string(),
+            album_title: "Sample Soundtrack".to_string(),
+            album_artist: Some("Example Composer".to_string()),
+            release_year: Some(1999),
+            track_number: Some(2),
+            disc_number: Some(1),
+            duration_ms: 86_000,
+            art_url: None,
+            art_hash: None,
+            codec: "mp3".to_string(),
+            file_mtime: Some(100),
+            file_size: Some(1000),
+            source_origin: "direct_scan".to_string(),
+        };
+        let rescued = infer_second_pass_rescue_candidate(&track, &HashMap::new(), &HashMap::new())
+            .expect("folder structure rescue");
+        assert!(
+            rescued
+                .signals
+                .iter()
+                .all(|s| !s.contains("NFD decomposed accent bytes"))
+        );
+
+        let mut cand = IdentityReleaseCandidate {
+            title: "Opening".to_string(),
+            artist: "Composer A".to_string(),
+            album: "サンプル オリジナル・ゲーム・サントラ".to_string(),
+            album_artist: "Composer A".to_string(),
+            track_number: Some(1),
+            track_total: None,
+            disc_number: Some(1),
+            year: Some(1999),
+            isrc: None,
+            mb_recording_id: "rec-1".to_string(),
+            mb_release_id: None,
+            release_kind: "Album".to_string(),
+            acoustid_score: 0.9,
+            owned_tracks_on_release: 0,
+            contextual_score: 90,
+            signals: vec![],
+            english_album: None,
+            english_artist: None,
+        };
+        let mut owned = HashMap::new();
+        let eng_key = crate::consolidation::normalize_album_key("サンプル Original Game Soundtrack");
+        owned.insert(("*".to_string(), eng_key), 12);
+
+        enrich_candidate_english_and_owned(&mut cand, &owned);
+        assert!(cand
+            .english_album
+            .as_deref()
+            .is_some_and(|e| e.contains("Original Game Soundtrack")));
+        assert_eq!(cand.owned_tracks_on_release, 12);
+        assert!(cand
+            .signals
+            .iter()
+            .any(|s| s.contains("Matches existing English album in your library (12 tracks)")));
     }
 }

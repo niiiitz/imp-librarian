@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountStateRecord {
@@ -629,12 +630,13 @@ impl LibrarianDb {
 
     pub fn query_tracks(&self, filter: &TrackQueryFilter) -> Result<(Vec<LocalTrackRecord>, usize)> {
         let conn = self.conn.lock().unwrap();
-        let search_pat = filter
+        let raw_search = filter
             .search
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+            .filter(|s| !s.is_empty());
+        let search_nfc = raw_search.map(|s| format!("%{}%", s.nfc().collect::<String>().to_lowercase()));
+        let search_nfd = raw_search.map(|s| format!("%{}%", s.nfd().collect::<String>().to_lowercase()));
         let mount_root = filter
             .mount_root
             .as_deref()
@@ -650,9 +652,10 @@ impl LibrarianDb {
         let total: i64 = conn.query_row(
             "SELECT COUNT(*) FROM local_index_cache
              WHERE (?1 IS NULL OR mount_root = ?1)
-               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(album_title) LIKE ?2 OR LOWER(COALESCE(album_artist, '')) LIKE ?2 OR LOWER(artists_json) LIKE ?2 OR LOWER(path) LIKE ?2)
+               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(album_title) LIKE ?2 OR LOWER(COALESCE(album_artist, '')) LIKE ?2 OR LOWER(artists_json) LIKE ?2 OR LOWER(path) LIKE ?2
+                    OR LOWER(title) LIKE ?4 OR LOWER(album_title) LIKE ?4 OR LOWER(COALESCE(album_artist, '')) LIKE ?4 OR LOWER(artists_json) LIKE ?4 OR LOWER(path) LIKE ?4)
                AND (?3 IS NULL OR LOWER(COALESCE(album_artist, '')) LIKE ?3 OR LOWER(artists_json) LIKE ?3)",
-            params![mount_root, search_pat, artist_pat],
+            params![mount_root, search_nfc, artist_pat, search_nfd],
             |r| r.get(0),
         )?;
 
@@ -665,13 +668,14 @@ impl LibrarianDb {
                     art_url, art_hash, codec, file_mtime, file_size, source_origin
              FROM local_index_cache
              WHERE (?1 IS NULL OR mount_root = ?1)
-               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(album_title) LIKE ?2 OR LOWER(COALESCE(album_artist, '')) LIKE ?2 OR LOWER(artists_json) LIKE ?2 OR LOWER(path) LIKE ?2)
+               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(album_title) LIKE ?2 OR LOWER(COALESCE(album_artist, '')) LIKE ?2 OR LOWER(artists_json) LIKE ?2 OR LOWER(path) LIKE ?2
+                    OR LOWER(title) LIKE ?4 OR LOWER(album_title) LIKE ?4 OR LOWER(COALESCE(album_artist, '')) LIKE ?4 OR LOWER(artists_json) LIKE ?4 OR LOWER(path) LIKE ?4)
                AND (?3 IS NULL OR LOWER(COALESCE(album_artist, '')) LIKE ?3 OR LOWER(artists_json) LIKE ?3)
              ORDER BY LOWER(COALESCE(album_artist, '')), LOWER(album_title), COALESCE(disc_number, 1), COALESCE(track_number, 9999), LOWER(title)
-             LIMIT ?4 OFFSET ?5",
+             LIMIT ?5 OFFSET ?6",
         )?;
         let rows = stmt.query_map(
-            params![mount_root, search_pat, artist_pat, limit, offset],
+            params![mount_root, search_nfc, artist_pat, search_nfd, limit, offset],
             |row| {
                 Ok(LocalTrackRecord {
                     uri: row.get(0)?,
@@ -696,6 +700,51 @@ impl LibrarianDb {
             },
         )?;
         Ok((rows.filter_map(Result::ok).collect(), total.max(0) as usize))
+    }
+
+    /// Looks up a single track in `local_index_cache` across raw, NFC, and NFD Unicode path forms.
+    pub fn find_track_by_path_unicode(&self, raw_path: &str) -> Result<Option<LocalTrackRecord>> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let nfc_path: String = trimmed.nfc().collect();
+        let nfd_path: String = trimmed.nfd().collect();
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT uri, path, mount_root, album_id, title, artists_json, album_title,
+                        album_artist, release_year, track_number, disc_number, duration_ms,
+                        art_url, art_hash, codec, file_mtime, file_size, source_origin
+                 FROM local_index_cache
+                 WHERE path = ?1 OR path = ?2 OR path = ?3
+                 LIMIT 1",
+                params![trimmed, nfc_path, nfd_path],
+                |row| {
+                    Ok(LocalTrackRecord {
+                        uri: row.get(0)?,
+                        path: row.get(1)?,
+                        mount_root: row.get(2)?,
+                        album_id: row.get(3)?,
+                        title: row.get(4)?,
+                        artists_json: row.get(5)?,
+                        album_title: row.get(6)?,
+                        album_artist: row.get(7)?,
+                        release_year: row.get(8)?,
+                        track_number: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+                        disc_number: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+                        duration_ms: row.get::<_, i64>(11)?.max(0) as u64,
+                        art_url: row.get(12)?,
+                        art_hash: row.get(13)?,
+                        codec: row.get(14)?,
+                        file_mtime: row.get(15)?,
+                        file_size: row.get(16)?,
+                        source_origin: row.get(17)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
     }
 
     pub fn insert_staged_operation(&self, row: &StagedOperationRow) -> Result<()> {
@@ -1240,5 +1289,60 @@ mod tests {
             .unwrap();
         assert_eq!(offline_res, 0);
         assert_eq!(db.count_cached_tracks().unwrap(), 1);
+    }
+
+    #[test]
+    fn query_tracks_matches_nfc_and_nfd_unicode_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = LibrarianDb::open(&tmp.path().join("librarian_unicode.db")).unwrap();
+
+        let nfd_folder = "サンフ\u{309A}ル・サントラ";
+        let nfc_folder = "サンプル・サントラ";
+        let nfd_path = format!("/Volumes/Music/{nfd_folder}/01 テ\u{3099}モ.mp3");
+        let nfc_path = format!("/Volumes/Music/{nfc_folder}/01 デモ.mp3");
+
+        let track = LocalTrackRecord {
+            uri: format!("file://{nfd_path}"),
+            path: nfd_path.clone(),
+            mount_root: "/Volumes/Music".to_string(),
+            album_id: None,
+            title: "テ\u{3099}モ・トラック".to_string(),
+            artists_json: r#"["Example Composer"]"#.to_string(),
+            album_title: nfd_folder.to_string(),
+            album_artist: Some("Example Composer".to_string()),
+            release_year: Some(2001),
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: 120_000,
+            art_url: None,
+            art_hash: None,
+            codec: "mp3".to_string(),
+            file_mtime: Some(100),
+            file_size: Some(2048),
+            source_origin: "direct_scan".to_string(),
+        };
+        db.upsert_single_track(&track).unwrap();
+
+        let (rows, total) = db
+            .query_tracks(&TrackQueryFilter {
+                search: Some("サントラ".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].path, nfd_path);
+
+        let (rows2, total2) = db
+            .query_tracks(&TrackQueryFilter {
+                search: Some("デモ".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total2, 1);
+        assert_eq!(rows2[0].path, nfd_path);
+
+        let found_nfc = db.find_track_by_path_unicode(&nfc_path).unwrap();
+        assert!(found_nfc.is_some());
+        assert_eq!(found_nfc.unwrap().path, nfd_path);
     }
 }

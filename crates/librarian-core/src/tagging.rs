@@ -107,7 +107,7 @@ fn read_track_tags_inner(path: &Path, include_art_data_url: bool) -> Result<Trac
         snap.track_total = t.track_total();
         snap.disc_number = t.disk();
         snap.disc_total = t.disk_total();
-        snap.year = t.year();
+        snap.year = extract_tag_year(t);
         snap.genre = t.genre().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         snap.composer = t
             .get_string(&ItemKey::Composer)
@@ -142,6 +142,34 @@ fn read_track_tags_inner(path: &Path, include_art_data_url: bool) -> Result<Trac
     }
 
     Ok(snap)
+}
+
+/// Extracts a 4-digit release year `(1000..=2100)` from `tag.year()` or fallback ISO date strings
+/// such as MP4 `©day` / ID3 `TDRC` (`"2012-06-12T07:00:00Z"`).
+pub fn extract_tag_year(tag: &Tag) -> Option<u32> {
+    if let Some(y) = tag.year().filter(|y| (1000..=2100).contains(y)) {
+        return Some(y);
+    }
+    for key in [
+        ItemKey::RecordingDate,
+        ItemKey::ReleaseDate,
+        ItemKey::OriginalReleaseDate,
+        ItemKey::Year,
+    ] {
+        if let Some(raw) = tag.get_string(&key) {
+            let trimmed = raw.trim();
+            if let Some(prefix) = trimmed.get(..4) {
+                if prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(parsed) = prefix.parse::<u32>() {
+                        if (1000..=2100).contains(&parsed) {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Computes a canonical 16-hex `blake3` hash of embedded/cached cover artwork.
@@ -618,5 +646,32 @@ mod tests {
         let snap = read_track_tags(&wav_path).unwrap();
         assert!(snap.has_artwork);
         assert_eq!(snap.art_mime.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn extract_tag_year_handles_iso_dates_and_rejects_invalid() {
+        let mut tag_set = Tag::new(lofty::tag::TagType::Id3v2);
+        tag_set.set_year(1998);
+        assert_eq!(extract_tag_year(&tag_set), Some(1998));
+
+        let mut tag_tdrc = Tag::new(lofty::tag::TagType::Id3v2);
+        tag_tdrc.insert_text(ItemKey::RecordingDate, "2012-06-12T07:00:00Z".to_string());
+        assert_eq!(extract_tag_year(&tag_tdrc), Some(2012));
+
+        let mut tag_mp4 = Tag::new(lofty::tag::TagType::Mp4Ilst);
+        tag_mp4.insert_text(ItemKey::ReleaseDate, "1996-03-01".to_string());
+        assert_eq!(extract_tag_year(&tag_mp4), Some(1996));
+
+        let mut tag_orig = Tag::new(lofty::tag::TagType::VorbisComments);
+        tag_orig.insert_text(ItemKey::OriginalReleaseDate, "1989".to_string());
+        assert_eq!(extract_tag_year(&tag_orig), Some(1989));
+
+        let mut tag_invalid = Tag::new(lofty::tag::TagType::Id3v2);
+        tag_invalid.insert_text(ItemKey::RecordingDate, "not-a-year".to_string());
+        assert_eq!(extract_tag_year(&tag_invalid), None);
+
+        let mut tag_oob = Tag::new(lofty::tag::TagType::Id3v2);
+        tag_oob.insert_text(ItemKey::Year, "9999".to_string());
+        assert_eq!(extract_tag_year(&tag_oob), None);
     }
 }

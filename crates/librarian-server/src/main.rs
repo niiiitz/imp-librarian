@@ -20,7 +20,15 @@ async fn main() -> Result<()> {
     let bridge = ImpBridgeClient::new(&imp_url);
     bridge.spawn_playback_guard_ws();
 
-    let addr = spawn_server(AppState { db, bridge }, 18899).await?;
+    let addr = spawn_server(
+        AppState {
+            db,
+            bridge,
+            on_focus_window: None,
+        },
+        18899,
+    )
+    .await?;
     tracing::info!("imp-librarian headless server listening on http://{addr}");
     tokio::signal::ctrl_c().await?;
     Ok(())

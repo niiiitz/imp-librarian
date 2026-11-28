@@ -143,6 +143,11 @@ export const StagingPanel: React.FC<StagingPanelProps> = ({
                   ×
                 </button>
               </div>
+              {!op.new_path && op.old_path && (
+                <div className="muted" style={{ fontSize: 11, marginBottom: 4 }} title={op.old_path}>
+                  {op.old_path.split('/').pop()}
+                </div>
+              )}
               {op.new_path && (
                 <div className="diff-box">
                   <div className="diff-old">− {op.old_path}</div>
@@ -159,6 +164,7 @@ export const StagingPanel: React.FC<StagingPanelProps> = ({
               ))}
               {op.payload.new_art_summary && (
                 <div className="diff-box">
+                  <span className="muted">Cover Art: </span>
                   <span className="diff-old">{op.payload.old_art_summary || 'None'}</span>
                   <span> → </span>
                   <span className="diff-new">{op.payload.new_art_summary}</span>

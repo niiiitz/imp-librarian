@@ -5,6 +5,7 @@ import {
   CollectionCoherenceProposal,
   DeepCatalogRecommendation,
   DeepCatalogScanProgress,
+  DeepCatalogScanSummary,
   fetchDeepCatalogScanStatus,
   importFolderToLibrary,
   lookupCollectionReleases,
@@ -24,6 +25,7 @@ interface CollectionCoherenceViewProps {
   onStage: (items: StagedOperationInput[]) => void;
   onDismiss: (clusterKey: string) => void;
   onOpenEmptyFolders?: () => void;
+  onOpenCollections?: (query: string) => void;
 }
 
 function isDjMixProposal(p: CollectionCoherenceProposal): boolean {
@@ -73,6 +75,7 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
   onStage,
   onDismiss,
   onOpenEmptyFolders,
+  onOpenCollections,
 }) => {
   const [viewMode, setViewMode] = useState<'shelves' | 'list'>('shelves');
   const [search, setSearch] = useState('');
@@ -105,6 +108,7 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
   const [deepArtistFilter, setDeepArtistFilter] = useState('');
   const [runningDeepScan, setRunningDeepScan] = useState(false);
   const [deepProgress, setDeepProgress] = useState<DeepCatalogScanProgress | null>(null);
+  const [deepSummary, setDeepSummary] = useState<DeepCatalogScanSummary | null>(null);
   const [deepRecommendations, setDeepRecommendations] = useState<DeepCatalogRecommendation[]>([]);
   const [deepScanError, setDeepScanError] = useState<string | null>(null);
 
@@ -116,6 +120,7 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
         const res = await fetchDeepCatalogScanStatus();
         if (mounted && res.ok) {
           setDeepProgress(res.progress);
+          setDeepSummary(res.progress.summary ?? null);
           if (res.progress.recommendations.length > 0) {
             setDeepRecommendations(res.progress.recommendations);
           }
@@ -137,6 +142,9 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
         const res = await fetchDeepCatalogScanStatus();
         if (res.ok) {
           setDeepProgress(res.progress);
+          if (res.progress.summary !== undefined) {
+            setDeepSummary(res.progress.summary ?? null);
+          }
           setDeepRecommendations(res.progress.recommendations);
         }
       } catch {
@@ -158,6 +166,7 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
     }
     setRunningDeepScan(true);
     setDeepScanError(null);
+    setDeepSummary(null);
     setDeepRecommendations([]);
     try {
       const filt = (artistOverride ?? deepArtistFilter).trim();
@@ -168,8 +177,9 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
       if (!res.ok) {
         setDeepScanError(res.error || 'Deep Catalog Scan failed');
       } else {
+        setDeepSummary(res.summary ?? null);
         setDeepRecommendations(res.recommendations);
-        if (res.recommendations.length === 0) {
+        if (res.recommendations.length === 0 && !res.summary) {
           setDeepScanError(
             filt
               ? `No cross-album consolidation or misplaced tracks detected for "${filt}".`
@@ -196,6 +206,7 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
         setDeepScanError(res.error || 'Failed to start Full-Library Deep Scan');
       } else {
         setDeepProgress(res.progress);
+        setDeepSummary(res.progress.summary ?? null);
         setDeepRecommendations(res.progress.recommendations);
       }
     } catch (e) {
@@ -515,8 +526,8 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
           <div className="row-gap" style={{ flexWrap: 'wrap' }}>
             <input
               className="input"
-              style={{ width: 210 }}
-              placeholder="Filter by artist name or leave blank…"
+              style={{ width: 220 }}
+              placeholder="Filter by artist or album name…"
               value={deepArtistFilter}
               onChange={(e) => setDeepArtistFilter(e.target.value)}
               onKeyDown={(e) => {
@@ -590,6 +601,51 @@ export const CollectionCoherenceView: React.FC<CollectionCoherenceViewProps> = (
                   }}
                 />
               </div>
+            )}
+          </div>
+        )}
+
+        {deepSummary && !deepProgress?.active && deepRecommendations.length === 0 && (
+          <div
+            className="diff-box"
+            style={{
+              marginTop: 10,
+              fontSize: 11.5,
+              borderColor:
+                deepSummary.matched_tracks > 0
+                  ? 'rgba(46, 196, 182, 0.4)'
+                  : 'rgba(245, 158, 11, 0.45)',
+              background:
+                deepSummary.matched_tracks > 0
+                  ? 'rgba(46, 196, 182, 0.08)'
+                  : 'rgba(245, 158, 11, 0.08)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div>
+              <div>{deepSummary.note}</div>
+              {deepSummary.sample_matched_albums.length > 0 && (
+                <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                  Matched: {deepSummary.sample_matched_albums.join(', ')}
+                </div>
+              )}
+            </div>
+            {deepSummary.matched_tracks > 0 && onOpenCollections && (
+              <button
+                className="btn primary"
+                style={{ fontSize: 11.5 }}
+                onClick={() =>
+                  onOpenCollections(
+                    deepSummary.query || deepArtistFilter.trim() || deepSummary.sample_matched_albums[0] || '',
+                  )
+                }
+              >
+                Open in Collections &amp; Metadata →
+              </button>
             )}
           </div>
         )}

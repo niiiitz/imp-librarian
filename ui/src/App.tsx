@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApplyProgressSnapshot,
   applyStagedBatch,
@@ -11,13 +11,16 @@ import {
   fetchApplyProgress,
   fetchEmptyFolders,
   fetchJournals,
+  fetchPendingFocusTrack,
   fetchScanProgress,
   fetchStaging,
   fetchStatus,
   FormatVariantGroup,
+  LocalTrackRecord,
   PreflightReport,
   probeMounts,
   recordDecision,
+  resolveTrackByPath,
   revealPathInOs,
   runPreflight,
   scanArtistContainers,
@@ -62,6 +65,71 @@ export const App: React.FC = () => {
 
   const [artworkIssuesCount, setArtworkIssuesCount] = useState<number | null>(null);
   const [catalogRefreshToken, setCatalogRefreshToken] = useState(0);
+  const [collectionsSearchSeed, setCollectionsSearchSeed] = useState<{
+    query: string;
+    nonce: number;
+  } | null>(null);
+  const [focusedEditorTrack, setFocusedEditorTrack] = useState<{
+    track: LocalTrackRecord;
+    nonce: number;
+  } | null>(null);
+  const lastFocusSeqRef = useRef(0);
+
+  const openTrackInLibrarian = useCallback(
+    async (uriOrPath: string, targetTab: 'editor' | 'artwork' = 'editor') => {
+      try {
+        const res = await resolveTrackByPath(uriOrPath);
+        if (!res.ok || !res.track) {
+          setBanner(res.error || 'Could not resolve track path on disk');
+          return;
+        }
+        if (targetTab === 'artwork') {
+          setCollectionsSearchSeed({
+            query: res.track.album_title || res.track.title,
+            nonce: Date.now(),
+          });
+          setTab('artwork');
+        } else {
+          setFocusedEditorTrack({ track: res.track, nonce: Date.now() });
+          setTab('editor');
+        }
+        if (res.imported_now) {
+          setBanner(`Probed & imported "${res.track.title}" directly from disk.`);
+        }
+      } catch (e) {
+        setBanner(e instanceof Error ? e.message : 'Failed to open track');
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const paramTrack = new URLSearchParams(window.location.search).get('track');
+    if (paramTrack && paramTrack.trim()) {
+      void openTrackInLibrarian(paramTrack.trim(), 'editor');
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchPendingFocusTrack(lastFocusSeqRef.current);
+        if (res.ok && res.request) {
+          lastFocusSeqRef.current = res.request.seq;
+          if (res.request.target_tab === 'artwork') {
+            setCollectionsSearchSeed({
+              query: res.request.track.album_title || res.request.track.title,
+              nonce: Date.now(),
+            });
+            setTab('artwork');
+          } else {
+            setFocusedEditorTrack({ track: res.request.track, nonce: Date.now() });
+            setTab('editor');
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [openTrackInLibrarian]);
 
   const [staged, setStaged] = useState<StagedOperationView[]>([]);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
@@ -264,11 +332,20 @@ export const App: React.FC = () => {
     try {
       const res = await applyStagedBatch(label);
       const r = res.report;
-      setBanner(
-        `Applied ${r.applied_count} operations (Imp sync: ${r.imp_sync_status})${
-          r.circuit_breaker_tripped ? ' — SMB Mount Circuit Breaker tripped; remaining ops paused.' : ''
-        }`,
-      );
+      const details: string[] = [`Imp sync: ${r.imp_sync_status}`];
+      if (r.skipped_playback_count > 0) {
+        details.push(`${r.skipped_playback_count} skipped (playing in Imp — pause or switch tracks)`);
+      }
+      if (r.paused_mount_lost_count > 0) {
+        details.push(`${r.paused_mount_lost_count} paused (mount offline)`);
+      }
+      if (r.circuit_breaker_tripped) {
+        details.push('SMB Mount Circuit Breaker tripped; remaining ops paused');
+      }
+      if (r.errors.length > 0) {
+        details.push(`Errors: ${r.errors.slice(0, 2).join('; ')}`);
+      }
+      setBanner(`Applied ${r.applied_count} operations (${details.join(' · ')})`);
       setPreflight(null);
       await refreshAll();
       await refreshScans();
@@ -304,6 +381,7 @@ export const App: React.FC = () => {
         onScanFolder={handleScanFolder}
         onProbeMounts={handleProbeMounts}
         onOpenEmptyFolders={handleOpenEmptyFolders}
+        onInspectNowPlaying={(uri) => void openTrackInLibrarian(uri, 'editor')}
       />
 
       {offlineMounts.length > 0 && (
@@ -405,7 +483,7 @@ export const App: React.FC = () => {
           className={`nav-tab ${tab === 'artwork' ? 'active' : ''}`}
           onClick={() => setTab('artwork')}
         >
-          Collections &amp; Artwork
+          Collections &amp; Metadata
           {artworkIssuesCount !== null ? ` (${artworkIssuesCount})` : ''}
         </button>
         <button
@@ -446,6 +524,10 @@ export const App: React.FC = () => {
               onStage={handleStage}
               onDismiss={handleDismiss}
               onOpenEmptyFolders={handleOpenEmptyFolders}
+              onOpenCollections={(query) => {
+                setCollectionsSearchSeed({ query, nonce: Date.now() });
+                setTab('artwork');
+              }}
             />
           )}
           {tab === 'artwork' && (
@@ -453,9 +535,13 @@ export const App: React.FC = () => {
               onStage={handleStage}
               refreshToken={catalogRefreshToken}
               onCountsLoaded={setArtworkIssuesCount}
+              initialSearch={collectionsSearchSeed?.query}
+              initialSearchNonce={collectionsSearchSeed?.nonce}
             />
           )}
-          {tab === 'editor' && <LibraryEditorView onStage={handleStage} />}
+          {tab === 'editor' && (
+            <LibraryEditorView onStage={handleStage} focusedTrack={focusedEditorTrack} />
+          )}
         </main>
 
         <StagingPanel

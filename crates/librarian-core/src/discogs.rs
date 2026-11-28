@@ -316,10 +316,13 @@ pub async fn search_collection_releases(
     let effective_artist = artist_query
         .map(str::trim)
         .filter(|s| {
+            let low_s = s.to_ascii_lowercase();
+            let low_alb = cleaned_album.to_ascii_lowercase();
             !s.is_empty()
                 && !s.eq_ignore_ascii_case("Various Artists")
                 && !s.eq_ignore_ascii_case("Unknown Artist")
                 && *s != album_query
+                && !low_alb.contains(&low_s)
         })
         .or(dj_hint.as_deref());
 
@@ -1997,57 +2000,153 @@ pub fn evaluate_artist_catalog_against_releases(
     recommendations
 }
 
-/// Runs a live Deep Catalog Quality Scan for a specific artist (or the top fragmented artists in the library)
-/// by fetching official Discogs / MusicBrainz release tracklists for the artist's albums and comparing
-/// all owned tracks against those authoritative tracklists.
-pub async fn run_deep_catalog_scan(
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeepCatalogScanSummary {
+    pub query: Option<String>,
+    pub matched_tracks: usize,
+    pub matched_artists: usize,
+    pub matched_albums: usize,
+    pub single_folder_cohesive_albums: usize,
+    pub sample_matched_albums: Vec<String>,
+    pub note: String,
+}
+
+type DeepCandidateBucket = (String, Vec<LocalTrackRecord>, usize, bool);
+
+fn build_deep_catalog_candidates(
     all_tracks: &[LocalTrackRecord],
-    artist_filter: Option<&str>,
+    query_filter: Option<&str>,
     max_artists: usize,
-    override_token: Option<&str>,
-) -> Result<Vec<DeepCatalogRecommendation>> {
-    use std::collections::HashMap;
-    let mut by_artist: HashMap<String, (String, Vec<LocalTrackRecord>)> = HashMap::new();
+) -> (Vec<DeepCandidateBucket>, DeepCatalogScanSummary) {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use unicode_normalization::UnicodeNormalization;
+
+    let trimmed_query = query_filter.map(str::trim).filter(|s| !s.is_empty());
+    let filter_art_key = trimmed_query.map(crate::artist_containers::canonicalize_artist_key);
+    let filter_alb_key = trimmed_query.map(crate::consolidation::normalize_album_key);
+    let filter_lower = trimmed_query.map(|s| s.to_ascii_lowercase());
+
+    // 1. Collect tracks grouped into artist (or VA album) buckets, plus matched tracks when filtered
+    let mut full_by_bucket: HashMap<String, (String, Vec<LocalTrackRecord>)> = HashMap::new();
+    let mut matched_tracks: Vec<&LocalTrackRecord> = Vec::new();
+    let mut matched_bucket_keys: HashSet<String> = HashSet::new();
 
     for t in all_tracks {
         if t.mount_root.trim().is_empty() {
             continue;
         }
-        let eff_art = t
+        let raw_eff = t
             .album_artist
             .clone()
             .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Various Artists"))
             .unwrap_or_else(|| t.effective_artist());
-        if eff_art.trim().is_empty()
-            || eff_art.eq_ignore_ascii_case("Various Artists")
-            || eff_art.eq_ignore_ascii_case("Unknown Artist")
-        {
-            continue;
-        }
-        let art_key = crate::artist_containers::canonicalize_artist_key(&eff_art);
-        if art_key.is_empty() {
-            continue;
-        }
-        if let Some(filter) = artist_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            let filter_key = crate::artist_containers::canonicalize_artist_key(filter);
-            if filter_key.is_empty() || !art_key.contains(&filter_key) {
+        let is_generic = raw_eff.trim().is_empty()
+            || raw_eff.eq_ignore_ascii_case("Various Artists")
+            || raw_eff.eq_ignore_ascii_case("Unknown Artist");
+
+        let (bucket_key, bucket_display) = if is_generic {
+            if trimmed_query.is_none() {
                 continue;
             }
+            let ak = crate::consolidation::normalize_album_key(&t.album_title);
+            if ak.is_empty() {
+                continue;
+            }
+            (format!("album::{ak}"), t.album_title.clone())
+        } else {
+            let ak = crate::artist_containers::canonicalize_artist_key(&raw_eff);
+            if ak.is_empty() {
+                continue;
+            }
+            (ak, raw_eff.clone())
+        };
+
+        if let Some(q_low) = filter_lower.as_deref() {
+            let art_norm = crate::artist_containers::canonicalize_artist_key(&raw_eff);
+            let artist_hit = filter_art_key
+                .as_deref()
+                .is_some_and(|fk| !fk.is_empty() && art_norm.contains(fk))
+                || raw_eff.to_ascii_lowercase().contains(q_low);
+            let alb_norm = crate::consolidation::normalize_album_key(&t.album_title);
+            let album_hit = filter_alb_key
+                .as_deref()
+                .is_some_and(|ak| !ak.is_empty() && alb_norm.contains(ak))
+                || t.album_title.to_ascii_lowercase().contains(q_low);
+
+            if artist_hit || album_hit {
+                matched_tracks.push(t);
+                matched_bucket_keys.insert(bucket_key.clone());
+            }
         }
-        let entry = by_artist
-            .entry(art_key)
-            .or_insert_with(|| (eff_art.clone(), Vec::new()));
+
+        let entry = full_by_bucket
+            .entry(bucket_key)
+            .or_insert_with(|| (bucket_display, Vec::new()));
         entry.1.push(t.clone());
     }
 
-    let filter_key_opt = artist_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::artist_containers::canonicalize_artist_key);
+    let mut summary = DeepCatalogScanSummary {
+        query: trimmed_query.map(ToOwned::to_owned),
+        ..Default::default()
+    };
 
-    // Score artists by how fragmented their local albums are (e.g. having a main album >= 3 tracks + multiple 1..=4 track folders)
+    if let Some(q) = trimmed_query {
+        summary.matched_tracks = matched_tracks.len();
+        summary.matched_artists = matched_bucket_keys.len();
+
+        let mut album_dirs: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+        let mut ordered_titles: BTreeSet<String> = BTreeSet::new();
+        for t in &matched_tracks {
+            let alb_key = crate::consolidation::normalize_album_key(&t.album_title);
+            if alb_key.is_empty() {
+                continue;
+            }
+            let dir: String = std::path::Path::new(&t.path)
+                .parent()
+                .map(|p| p.to_string_lossy().nfc().collect())
+                .unwrap_or_default();
+            ordered_titles.insert(t.album_title.clone());
+            let e = album_dirs
+                .entry(alb_key)
+                .or_insert_with(|| (t.album_title.clone(), HashSet::new()));
+            if !dir.is_empty() {
+                e.1.insert(dir);
+            }
+        }
+        summary.matched_albums = album_dirs.len();
+        summary.single_folder_cohesive_albums =
+            album_dirs.values().filter(|(_, dirs)| dirs.len() <= 1).count();
+        summary.sample_matched_albums = ordered_titles.into_iter().take(5).collect();
+        summary.note = if summary.matched_tracks == 0 {
+            format!("No artists or albums matching \"{q}\" were found in the local library cache.")
+        } else if summary.matched_albums > 0
+            && summary.single_folder_cohesive_albums == summary.matched_albums
+        {
+            format!(
+                "Matched {} album(s) ({} tracks) for \"{q}\" — already cohesive in 1 folder each with no cross-folder splits. Use Collections & Metadata Workbench to edit release year or cover art.",
+                summary.matched_albums, summary.matched_tracks
+            )
+        } else {
+            format!(
+                "Matched {} artist/album bucket(s) and {} album(s) ({} tracks) for \"{q}\".",
+                summary.matched_artists, summary.matched_albums, summary.matched_tracks
+            )
+        };
+    }
+
+    // Filter down to matched buckets when a query filter is active
+    let active_buckets: HashMap<String, (String, Vec<LocalTrackRecord>)> = if trimmed_query.is_some()
+    {
+        full_by_bucket
+            .into_iter()
+            .filter(|(k, _)| matched_bucket_keys.contains(k))
+            .collect()
+    } else {
+        full_by_bucket
+    };
+
     let mut candidate_artists: Vec<(String, Vec<LocalTrackRecord>, usize, bool)> = Vec::new();
-    for (key, (display_artist, tracks)) in by_artist {
+    for (key, (display_artist, tracks)) in active_buckets {
         let mut alb_counts: HashMap<String, usize> = HashMap::new();
         for t in &tracks {
             let ak = crate::consolidation::normalize_album_key(&t.album_title);
@@ -2055,23 +2154,52 @@ pub async fn run_deep_catalog_scan(
                 *alb_counts.entry(ak).or_insert(0) += 1;
             }
         }
-        if alb_counts.len() < 2 && artist_filter.is_none() {
+        if alb_counts.len() < 2 && trimmed_query.is_none() {
             continue;
         }
         let has_anchor = alb_counts.values().any(|&c| c >= 3);
         let small_fragments = alb_counts.values().filter(|&&c| c <= 4).count();
-        let exact_match = filter_key_opt.as_deref() == Some(key.as_str());
-        if artist_filter.is_some() || (has_anchor && small_fragments >= 1) || small_fragments >= 4 {
+        let exact_match = filter_art_key.as_deref() == Some(key.as_str());
+        if trimmed_query.is_some() || (has_anchor && small_fragments >= 1) || small_fragments >= 4 {
             candidate_artists.push((display_artist, tracks, small_fragments, exact_match));
         }
     }
     candidate_artists.sort_by_key(|(_, tracks, frags, exact)| {
         std::cmp::Reverse((*exact, *frags, tracks.len()))
     });
+    candidate_artists.truncate(max_artists.max(1));
 
-    let max_albums_per_artist = if artist_filter.is_some() { 14 } else { 5 };
+    if trimmed_query.is_none() {
+        summary.matched_artists = candidate_artists.len();
+        summary.matched_tracks = candidate_artists.iter().map(|(_, tr, _, _)| tr.len()).sum();
+        summary.note = format!(
+            "Evaluating {} candidate fragmented artist(s) ({} tracks).",
+            summary.matched_artists, summary.matched_tracks
+        );
+    }
+
+    (candidate_artists, summary)
+}
+
+/// Runs a live Deep Catalog Quality Scan for a specific artist or album query
+/// (or the top fragmented artists in the library) and returns both recommendations and a match summary.
+pub async fn run_deep_catalog_scan_with_summary(
+    all_tracks: &[LocalTrackRecord],
+    artist_filter: Option<&str>,
+    max_artists: usize,
+    override_token: Option<&str>,
+) -> Result<(Vec<DeepCatalogRecommendation>, DeepCatalogScanSummary)> {
+    use std::collections::HashMap;
+    let (candidate_artists, summary) =
+        build_deep_catalog_candidates(all_tracks, artist_filter, max_artists);
+
+    let max_albums_per_artist = if artist_filter.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        14
+    } else {
+        5
+    };
     let mut all_recs = Vec::new();
-    for (artist_name, tracks, _, _) in candidate_artists.into_iter().take(max_artists.max(1)) {
+    for (artist_name, tracks, _, _) in candidate_artists {
         // Distinct album titles currently owned for this artist (sorted by track count descending)
         let mut album_map: HashMap<String, (String, usize)> = HashMap::new();
         for t in &tracks {
@@ -2165,7 +2293,20 @@ pub async fn run_deep_catalog_scan(
         all_recs.append(&mut recs);
     }
 
-    Ok(all_recs)
+    Ok((all_recs, summary))
+}
+
+/// Runs a live Deep Catalog Quality Scan returning only recommendations.
+pub async fn run_deep_catalog_scan(
+    all_tracks: &[LocalTrackRecord],
+    artist_filter: Option<&str>,
+    max_artists: usize,
+    override_token: Option<&str>,
+) -> Result<Vec<DeepCatalogRecommendation>> {
+    let (recs, _) =
+        run_deep_catalog_scan_with_summary(all_tracks, artist_filter, max_artists, override_token)
+            .await?;
+    Ok(recs)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2176,6 +2317,8 @@ pub struct DeepCatalogScanProgress {
     pub current_artist: String,
     pub message: String,
     pub recommendations: Vec<DeepCatalogRecommendation>,
+    #[serde(default)]
+    pub summary: Option<DeepCatalogScanSummary>,
 }
 
 static DEEP_SCAN_PROGRESS: std::sync::OnceLock<std::sync::Mutex<DeepCatalogScanProgress>> =
@@ -2217,70 +2360,14 @@ pub fn start_background_deep_catalog_scan(
     max_artists: usize,
     override_token: Option<String>,
 ) -> DeepCatalogScanProgress {
-    use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
     // If a prior background scan is active, signal it to stop and replace it with the new request
     DEEP_SCAN_CANCEL.store(true, Ordering::SeqCst);
 
-    // Collect candidate fragmented artists
-    let mut by_artist: HashMap<String, (String, Vec<LocalTrackRecord>)> = HashMap::new();
-    for t in &all_tracks {
-        if t.mount_root.trim().is_empty() {
-            continue;
-        }
-        let eff_art = t
-            .album_artist
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Various Artists"))
-            .unwrap_or_else(|| t.effective_artist());
-        if eff_art.trim().is_empty()
-            || eff_art.eq_ignore_ascii_case("Various Artists")
-            || eff_art.eq_ignore_ascii_case("Unknown Artist")
-        {
-            continue;
-        }
-        let art_key = crate::artist_containers::canonicalize_artist_key(&eff_art);
-        if art_key.is_empty() {
-            continue;
-        }
-        if let Some(filter) = artist_filter.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            let filter_key = crate::artist_containers::canonicalize_artist_key(filter);
-            if filter_key.is_empty() || !art_key.contains(&filter_key) {
-                continue;
-            }
-        }
-        let entry = by_artist
-            .entry(art_key)
-            .or_insert_with(|| (eff_art.clone(), Vec::new()));
-        entry.1.push(t.clone());
-    }
-
-    let mut candidate_artists: Vec<(String, usize)> = Vec::new();
-    for (_key, (display_artist, tracks)) in by_artist {
-        let mut alb_counts: HashMap<String, usize> = HashMap::new();
-        for t in &tracks {
-            let ak = crate::consolidation::normalize_album_key(&t.album_title);
-            if !ak.is_empty() {
-                *alb_counts.entry(ak).or_insert(0) += 1;
-            }
-        }
-        if alb_counts.len() < 2 && artist_filter.is_none() {
-            continue;
-        }
-        let has_anchor = alb_counts.values().any(|&c| c >= 3);
-        let small_fragments = alb_counts.values().filter(|&&c| c <= 4).count();
-        if artist_filter.is_some() || (has_anchor && small_fragments >= 1) || small_fragments >= 4 {
-            candidate_artists.push((display_artist, small_fragments));
-        }
-    }
-    candidate_artists.sort_by_key(|(_, frags)| std::cmp::Reverse(*frags));
-    let selected_artists: Vec<String> = candidate_artists
-        .into_iter()
-        .take(max_artists.max(1))
-        .map(|(a, _)| a)
-        .collect();
+    let (candidates, summary) =
+        build_deep_catalog_candidates(&all_tracks, artist_filter.as_deref(), max_artists);
+    let selected_artists: Vec<String> = candidates.into_iter().map(|(a, _, _, _)| a).collect();
 
     let total_artists = selected_artists.len();
     let initial = DeepCatalogScanProgress {
@@ -2289,11 +2376,14 @@ pub fn start_background_deep_catalog_scan(
         processed_artists: 0,
         current_artist: selected_artists.first().cloned().unwrap_or_default(),
         message: if total_artists > 0 {
-            format!("Starting Deep Catalog Scan across {total_artists} candidate artists…")
+            format!("Starting Deep Catalog Scan across {total_artists} candidate artist(s)/album(s)…")
+        } else if !summary.note.is_empty() {
+            summary.note.clone()
         } else {
-            "No matching fragmented artists found.".to_string()
+            "No matching fragmented artists or albums found.".to_string()
         },
         recommendations: Vec::new(),
+        summary: Some(summary.clone()),
     };
 
     if let Ok(mut g) = deep_scan_lock().lock() {
@@ -2305,6 +2395,7 @@ pub fn start_background_deep_catalog_scan(
     }
 
     DEEP_SCAN_CANCEL.store(false, Ordering::SeqCst);
+    let summary_for_task = summary;
     tokio::spawn(async move {
         for (idx, artist_name) in selected_artists.iter().enumerate() {
             if DEEP_SCAN_CANCEL.load(Ordering::SeqCst) {
@@ -2313,7 +2404,7 @@ pub fn start_background_deep_catalog_scan(
             if let Ok(mut g) = deep_scan_lock().lock() {
                 g.current_artist = artist_name.clone();
                 g.message = format!(
-                    "Auditing artist {}/{}: {} against Discogs & MusicBrainz… ({} recommendations found)",
+                    "Auditing {}/{}: {} against Discogs & MusicBrainz… ({} recommendations found)",
                     idx + 1,
                     total_artists,
                     artist_name,
@@ -2348,12 +2439,16 @@ pub fn start_background_deep_catalog_scan(
 
         if let Ok(mut g) = deep_scan_lock().lock() {
             g.active = false;
-            g.message = format!(
-                "Completed Deep Catalog Scan of {}/{} artists — found {} recommendations.",
-                g.processed_artists,
-                g.total_artists,
-                g.recommendations.len()
-            );
+            g.message = if g.recommendations.is_empty() && !summary_for_task.note.is_empty() {
+                summary_for_task.note.clone()
+            } else {
+                format!(
+                    "Completed Deep Catalog Scan of {}/{} artists/albums — found {} recommendations.",
+                    g.processed_artists,
+                    g.total_artists,
+                    g.recommendations.len()
+                )
+            };
         }
     });
 
@@ -2688,5 +2783,66 @@ mod tests {
             .expect("Should flag 'BalladHit''' as misplaced inside Early Album A");
         assert_eq!(misplaced.target_album, "Studio Album B");
         assert!(misplaced.summary_headline.contains("BalladHit"));
+    }
+
+    #[test]
+    fn deep_catalog_candidates_match_album_titles_and_single_folder_osts() {
+        let mk_local = |artist: &str, album: &str, tn: u32, title: &str| -> LocalTrackRecord {
+            let dir = format!("/Music/{artist}/{album}");
+            let path = format!("{dir}/{tn:02} {title}.m4a");
+            LocalTrackRecord {
+                uri: format!("file://{path}"),
+                path,
+                mount_root: "/Music".to_string(),
+                album_id: None,
+                title: title.to_string(),
+                artists_json: format!(r#"["{artist}"]"#),
+                album_title: album.to_string(),
+                album_artist: Some(artist.to_string()),
+                release_year: None,
+                track_number: Some(tn),
+                disc_number: Some(1),
+                duration_ms: 180_000,
+                art_url: None,
+                art_hash: None,
+                codec: "m4a".to_string(),
+                file_mtime: None,
+                file_size: Some(4_000_000),
+                source_origin: "direct_scan".to_string(),
+            }
+        };
+        let tracks = vec![
+            mk_local("Rock Band", "Early Album A", 1, "Track One"),
+            mk_local("Rock Band", "Early Album A", 2, "Track Two"),
+            mk_local("Rock Band", "Studio Album B", 1, "Track Three"),
+            mk_local("Various Artists", "Starlight Odyssey Soundtrack", 1, "Opening Theme"),
+            mk_local("Various Artists", "Starlight Odyssey Soundtrack", 2, "Ending Theme"),
+        ];
+
+        // 1. Search by album title whose album_artist is a different band name
+        let (cands, sum) = build_deep_catalog_candidates(&tracks, Some("Studio Album B"), 10);
+        assert_eq!(sum.matched_tracks, 1);
+        assert_eq!(sum.matched_albums, 1);
+        assert_eq!(sum.single_folder_cohesive_albums, 1);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].0, "Rock Band");
+        // Full artist bucket is kept so cross-folder album checks still inspect Early Album A too
+        assert_eq!(cands[0].1.len(), 3);
+
+        // 2. Search a cohesive single-folder Various Artists OST by title
+        let (ost_cands, ost_sum) =
+            build_deep_catalog_candidates(&tracks, Some("starlight odyssey"), 10);
+        assert_eq!(ost_sum.matched_tracks, 2);
+        assert_eq!(ost_sum.matched_albums, 1);
+        assert_eq!(ost_sum.single_folder_cohesive_albums, 1);
+        assert!(ost_sum.note.contains("already cohesive in 1 folder"));
+        assert_eq!(ost_cands.len(), 1);
+
+        // 3. Unmatched query produces clear note and 0 tracks
+        let (none_cands, none_sum) =
+            build_deep_catalog_candidates(&tracks, Some("nonexistent-query-xyz"), 10);
+        assert!(none_cands.is_empty());
+        assert_eq!(none_sum.matched_tracks, 0);
+        assert!(none_sum.note.contains("No artists or albums matching"));
     }
 }
