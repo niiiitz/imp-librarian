@@ -64,7 +64,7 @@ if os.path.isfile("Cargo.toml"):
         with open("Cargo.toml", "w", encoding="utf-8") as f:
             f.write(next_src)
 
-if [[ -f "Cargo.lock" ]]; then
+if os.path.isfile("Cargo.lock"):
     with open("Cargo.lock", "r", encoding="utf-8") as f:
         lock_src = f.read()
     lock_next = re.sub(
@@ -75,7 +75,6 @@ if [[ -f "Cargo.lock" ]]; then
     if lock_next != lock_src:
         with open("Cargo.lock", "w", encoding="utf-8") as f:
             f.write(lock_next)
-fi
 
 if os.path.isfile("README.md"):
     with open("README.md", "r", encoding="utf-8") as f:
@@ -87,8 +86,8 @@ if os.path.isfile("README.md"):
         readme_src,
     )
     readme_next = re.sub(
-        r"## Download Imp Librarian \(`v[^`]+`\)",
-        f"## Download Imp Librarian (`v{raw_ver}`)",
+        r"## Download Imp Librarian \(\x60v[^\x60]+\x60\)",
+        f"## Download Imp Librarian (\x60v{raw_ver}\x60)",
         readme_next,
     )
     readme_next = re.sub(
